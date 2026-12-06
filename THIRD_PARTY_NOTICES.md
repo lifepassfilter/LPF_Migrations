@@ -13,6 +13,8 @@ Migrations includes the following third-party software. Their licence texts are 
 | OpenDyslexic font (embedded) | Abbie Gonzalez | SIL Open Font License 1.1 | `licenses/OFL-OpenDyslexic.txt` |
 | Space Grotesk font (embedded) | The Space Grotesk Project Authors | SIL Open Font License 1.1 | `licenses/OFL-SpaceGrotesk.txt` |
 
+## Inspirations
+
 No code was copied from dearVR, Tonsturm Doppler or GRM Tools Atelier: Migrations is an independent
 implementation (VBAP panning, AmbiX spherical harmonics, a feedback delay network, flocking rules)
 written from published, well-known techniques.
