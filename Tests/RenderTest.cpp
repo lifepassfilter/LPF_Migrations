@@ -1,0 +1,334 @@
+// Offline test: checks the output formats, then runs the engine on synthetic signals and
+// checks Doppler, binaural cues, the safety stage, determinism and CPU cost.
+// Writes a few WAVs to listen to.
+#include <juce_audio_formats/juce_audio_formats.h>
+#include "Engine.h"
+
+static int failures = 0;
+static void check (bool ok, const juce::String& what)
+{
+    std::printf ("%s  %s\n", ok ? "ok  " : "FAIL", what.toRawUTF8());
+    if (! ok) ++failures;
+}
+
+static juce::AudioBuffer<float> sine (double sr, double secs, float freq, float amp = 0.5f)
+{
+    juce::AudioBuffer<float> b (2, (int) (sr * secs));
+    for (int i = 0; i < b.getNumSamples(); ++i)
+    {
+        const float s = amp * (float) std::sin (juce::MathConstants<double>::twoPi * freq * i / sr);
+        b.setSample (0, i, s); b.setSample (1, i, s);
+    }
+    return b;
+}
+
+static juce::AudioBuffer<float> chirps (double sr, double secs)
+{
+    juce::AudioBuffer<float> b (2, (int) (sr * secs));
+    juce::Random rnd (7);
+    for (int i = 0; i < b.getNumSamples(); ++i)
+    {
+        const double t = i / sr;
+        const double ph = std::fmod (t, 0.25);
+        const float env = ph < 0.08 ? (float) std::sin (juce::MathConstants<double>::pi * ph / 0.08) : 0.0f;
+        const float s = 0.4f * env * (float) std::sin (juce::MathConstants<double>::twoPi * (2500.0 + 8000.0 * ph) * t);
+        b.setSample (0, i, s + 0.02f * (rnd.nextFloat() - 0.5f));
+        b.setSample (1, i, s * 0.9f);
+    }
+    return b;
+}
+
+struct Run { juce::AudioBuffer<float> out; double seconds = 0.0; };
+
+static Run render (const migr::Params& p, const Spatial::Layout* layout, const juce::AudioBuffer<float>& src,
+                   double sr, int channels, int block = 256, bool playing = true,
+                   const std::vector<migr::PathPoint>* path = nullptr)
+{
+    juce::ScopedNoDenormals noDenormals;   // as in the plugin
+    migr::Engine e;
+    e.setLayout (layout);
+    if (path != nullptr) e.setPath (*path);
+    e.prepare (sr, block);
+    const int total = src.getNumSamples();
+    Run r;
+    r.out.setSize (channels, total);
+    r.out.clear();
+    juce::AudioBuffer<float> io (juce::jmax (2, channels), block);
+    migr::Transport tr; tr.playing = playing; tr.hasTime = true; tr.hasPpq = true; tr.bpm = 120.0;
+    const auto t0 = juce::Time::getHighResolutionTicks();
+    for (int pos = 0; pos < total; pos += block)
+    {
+        const int n = juce::jmin (block, total - pos);
+        io.setSize (juce::jmax (2, channels), n, false, false, true);
+        io.clear();
+        for (int c = 0; c < 2; ++c) io.copyFrom (c, 0, src, c, pos, n);
+        tr.timeSec = pos / sr;
+        tr.ppq = tr.timeSec * 2.0;
+        e.process (io, 2, tr, p);
+        for (int c = 0; c < channels; ++c) r.out.copyFrom (c, pos, io, c, 0, n);
+    }
+    r.seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+    return r;
+}
+
+static void write (const juce::AudioBuffer<float>& b, double sr, const juce::String& name)
+{
+    auto f = juce::File::getCurrentWorkingDirectory().getChildFile (name);
+    f.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (f), sr,
+                                                                    (unsigned) b.getNumChannels(), 24, {}, 0));
+    if (w) w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+}
+
+static float peak (const juce::AudioBuffer<float>& b)
+{
+    float m = 0.0f;
+    for (int c = 0; c < b.getNumChannels(); ++c) m = juce::jmax (m, b.getMagnitude (c, 0, b.getNumSamples()));
+    return m;
+}
+
+static bool finite (const juce::AudioBuffer<float>& b)
+{
+    for (int c = 0; c < b.getNumChannels(); ++c)
+        for (int i = 0; i < b.getNumSamples(); ++i)
+            if (! std::isfinite (b.getSample (c, i))) return false;
+    return true;
+}
+
+static float rms (const juce::AudioBuffer<float>& b, int ch, int start, int len)
+{
+    return b.getRMSLevel (ch, start, juce::jmin (len, b.getNumSamples() - start));
+}
+
+// frequency by counting rising zero crossings
+static float freqOf (const juce::AudioBuffer<float>& b, int ch, int start, int len, double sr)
+{
+    int crossings = 0, first = -1, last = -1;
+    for (int i = start + 1; i < start + len; ++i)
+        if (b.getSample (ch, i - 1) <= 0.0f && b.getSample (ch, i) > 0.0f)
+        {
+            if (first < 0) first = i;
+            last = i; ++crossings;
+        }
+    if (crossings < 2) return 0.0f;
+    return (float) ((crossings - 1) * sr / (last - first));
+}
+
+int main (int argc, char** argv)
+{
+    const double sr = 48000.0;
+    if (argc > 1 && juce::String (argv[1]) == "--bench")
+    {
+        // rough CPU breakdown, binaural, 96 agents
+        auto L = Spatial::build (1, false);
+        auto src = chirps (sr, 4.0);
+        auto bench = [&] (const char* what, std::function<void (migr::Params&)> f)
+        {
+            migr::Params p; p.swarmOn = true; p.agents = 96; p.pathMode = migr::PathOrbit; p.speed = 6; p.dist = 8;
+            f (p);
+            auto r = render (p, L.get(), src, sr, 2);
+            std::printf ("%-40s %5.1f %%\n", what, r.seconds / 4.0 * 100.0);
+        };
+        bench ("all", [] (migr::Params&) {});
+        bench ("no room", [] (migr::Params& p) { p.reflDb = -60; p.revDb = -60; });
+        bench ("no pitch jitter", [] (migr::Params& p) { p.pitchJitter = 0; });
+        bench ("no swarm", [] (migr::Params& p) { p.swarmOn = false; });
+        bench ("no swarm, no room", [] (migr::Params& p) { p.swarmOn = false; p.reflDb = -60; p.revDb = -60; });
+        return 0;
+    }
+
+    //--------------------------------------------------------------------------
+    // 1. every output format: channel count, finite gains, constant energy
+    std::vector<std::shared_ptr<const Spatial::Layout>> layouts;
+    for (int c = 0; c < Spatial::outputCustom; ++c)
+    {
+        auto t0 = juce::Time::getMillisecondCounterHiRes();
+        auto L = Spatial::build (c, false);
+        const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+        layouts.push_back (L);
+        bool ok = L != nullptr && L->outChannels == Spatial::channelsFor (c);
+        float worst = 0.0f;
+        juce::Random rnd (c);
+        for (int k = 0; k < 300 && ok; ++k)
+        {
+            const float az = rnd.nextFloat() * 360.0f - 180.0f, el = rnd.nextFloat() * 180.0f - 90.0f;
+            float g[Spatial::maxBuses] {};
+            L->gains (az, el, 1.0f, g);
+            float e = 0.0f;
+            for (int b = 0; b < L->buses; ++b) { if (! std::isfinite (g[b])) ok = false; e += g[b] * g[b]; }
+            if (L->kind == Spatial::Kind::ambisonics) e = g[0] * g[0];
+            worst = juce::jmax (worst, std::abs (e - 1.0f));
+            Spatial::SparseGains s; int hint = -1;
+            if (L->isSparse())
+            {
+                L->sparse (az, el, s, hint);
+                float es = 0.0f;
+                for (int i = 0; i < s.n; ++i) es += s.g[i] * s.g[i];
+                worst = juce::jmax (worst, std::abs (es - 1.0f));
+            }
+        }
+        check (ok && worst < 0.02f, juce::String (Spatial::outputNames[c]) + ": " + juce::String (L ? L->outChannels : 0)
+               + " ch, energy error " + juce::String (worst, 4) + ", built in " + juce::String (ms, 1) + " ms");
+    }
+
+    // VBAP: a source exactly on a speaker plays from that speaker only
+    {
+        auto L = Spatial::build (5, true);   // ring 8, channel 1 at the front
+        float g[Spatial::maxBuses] {};
+        L->gains (90.0f, 0.0f, 1.0f, g);
+        check (std::abs (g[2] - 1.0f) < 1e-3f && g[1] < 1e-3f, "Ring 8: source at 90 degrees plays on channel 3 only");
+        auto D = Spatial::build (18, true);  // dome 64
+        D->gains (0.0f, 90.0f, 1.0f, g);
+        float top = 0.0f; for (int b = 52; b < 64; ++b) top += g[b] * g[b];
+        check (top > 0.99f, "Dome 64: a sound straight above plays on the top ring");
+    }
+    // Ambisonics: AmbiX conventions
+    {
+        float y[64];
+        Spatial::sphericalHarmonics (7, -90.0f, 0.0f, y);   // left
+        check (std::abs (y[0] - 1.0f) < 1e-5f && std::abs (y[1] - 1.0f) < 1e-4f && std::abs (y[3]) < 1e-4f, "AmbiX: left = +Y (ACN 1), W = 1 (SN3D)");
+        Spatial::sphericalHarmonics (7, 0.0f, 90.0f, y);    // up
+        check (std::abs (y[2] - 1.0f) < 1e-4f, "AmbiX: up = +Z (ACN 2)");
+        // SN3D: the average of Y^2 over the sphere is 1 / (2l + 1)
+        auto pts = Spatial::fibonacciSphere (4000);
+        double acc = 0.0;
+        for (auto& p : pts) { Spatial::sphericalHarmonics (7, p.az, p.el, y); acc += (double) y[60] * y[60]; }
+        acc /= (double) pts.size();
+        check (std::abs (acc - 1.0 / 15.0) < 0.004, "SN3D normalisation at 7th order (mean Y^2 = 1/15): " + juce::String (acc, 4));
+    }
+    // custom layouts: IEM JSON
+    {
+        const std::string iem = R"({"Name":"Test","LoudspeakerLayout":{"Name":"Cube","Loudspeakers":[
+            {"Azimuth":45,"Elevation":0,"Radius":2,"IsImaginary":false,"Channel":1,"Gain":1},
+            {"Azimuth":-45,"Elevation":0,"Radius":2,"IsImaginary":false,"Channel":2,"Gain":1},
+            {"Azimuth":135,"Elevation":0,"Radius":2.5,"IsImaginary":false,"Channel":3,"Gain":1},
+            {"Azimuth":-135,"Elevation":0,"Radius":2.5,"IsImaginary":false,"Channel":4,"Gain":1},
+            {"Azimuth":45,"Elevation":40,"Radius":2,"IsImaginary":false,"Channel":5,"Gain":1},
+            {"Azimuth":-45,"Elevation":40,"Radius":2,"IsImaginary":false,"Channel":6,"Gain":1},
+            {"Azimuth":180,"Elevation":40,"Radius":2,"IsImaginary":false,"Channel":7,"Gain":1},
+            {"Azimuth":0,"Elevation":-90,"Radius":1,"IsImaginary":true,"Channel":20,"Gain":0}]}})";
+        std::vector<Spatial::Speaker> sp; std::string name, err;
+        const bool parsed = Spatial::parseLayoutJson (iem, sp, name, err);
+        auto L = parsed ? Spatial::buildCustom (sp, name, err) : nullptr;
+        bool ok = L != nullptr && L->outChannels == 7;
+        if (ok)
+        {
+            float g[Spatial::maxBuses] {};
+            L->gains (-45.0f, 0.0f, 1.0f, g);           // IEM +45 (left) = our -45
+            ok = g[0] > 0.99f;
+        }
+        check (ok, "Custom layout from an IEM JSON file (imaginary speaker, counter-clockwise azimuth) " + juce::String (err));
+        auto file = juce::File (__FILE__).getParentDirectory().getSiblingFile ("layouts").getChildFile ("example-cube-8.json");
+        std::vector<Spatial::Speaker> cube; std::string cname, cerr;
+        auto CL = Spatial::parseLayoutJson (file.loadFileAsString().toStdString(), cube, cname, cerr) ? Spatial::buildCustom (cube, cname, cerr) : nullptr;
+        check (CL != nullptr && CL->outChannels == 9 && CL->lfeChannel == 8 && CL->channelDelaySec[0] > 0.0f,
+               "Example layout file: 8 speakers + LFE on channel 9, delay alignment " + juce::String (CL ? CL->channelDelaySec[0] * 1000.0f : 0.0f, 2) + " ms on channel 1 " + juce::String (cerr));
+        std::vector<Spatial::Speaker> bad; std::string e2;
+        const bool refused = ! Spatial::parseLayoutJson ("{nope", bad, name, e2);
+        check (refused, "Broken JSON is refused: " + juce::String (e2));
+    }
+
+    //--------------------------------------------------------------------------
+    // 2. Doppler: a 1 kHz tone passing by at 20 m/s
+    {
+        migr::Params p;
+        p.pathMode = migr::PathPassBy; p.az = 90.0f; p.dist = 3.0f; p.pathSize = 60.0f; p.speed = 20.0f;
+        p.reflDb = -60.0f; p.revDb = -60.0f; p.airAbs = false; p.distLaw = 0.0f; p.focus = 0.0f;
+        auto src = sine (sr, 6.0, 1000.0f, 0.3f);
+        auto r = render (p, layouts[0].get(), src, sr, 2, 256, false);
+        const float fIn  = freqOf (r.out, 0, (int) (0.6 * sr), (int) (0.5 * sr), sr);
+        const float fOut = freqOf (r.out, 0, (int) (4.6 * sr), (int) (0.5 * sr), sr);
+        check (fIn > 1040.0f && fIn < 1075.0f && fOut < 965.0f && fOut > 930.0f,
+               "Doppler pass-by at 20 m/s: approaching " + juce::String (fIn, 1) + " Hz, going away " + juce::String (fOut, 1) + " Hz (expected about 1062 / 945)");
+        write (r.out, sr, "migrations_doppler_passby.wav");
+
+        p.doppler = false;
+        auto r2 = render (p, layouts[0].get(), src, sr, 2, 256, false);
+        const float f2 = freqOf (r2.out, 0, (int) (0.6 * sr), (int) (0.5 * sr), sr);
+        check (std::abs (f2 - 1000.0f) < 3.0f, "Doppler off: pitch unchanged (" + juce::String (f2, 1) + " Hz)");
+    }
+
+    // 3. Binaural: a source on the right is louder in the right ear
+    {
+        migr::Params p;
+        p.az = 90.0f; p.dist = 2.0f; p.reflDb = -60.0f; p.revDb = -60.0f;
+        auto src = chirps (sr, 2.0);
+        auto r = render (p, layouts[1].get(), src, sr, 2);
+        const float l = rms (r.out, 0, (int) sr / 2, (int) sr), rr = rms (r.out, 1, (int) sr / 2, (int) sr);
+        const float diff = juce::Decibels::gainToDecibels (rr / juce::jmax (1e-9f, l));
+        check (diff > 6.0f, "Binaural: source at 90 degrees is " + juce::String (diff, 1) + " dB louder on the right");
+    }
+
+    // 4. Safety: very loud input stays under the ceiling, NaN input is ignored
+    {
+        migr::Params p;
+        p.outDb = 12.0f; p.dist = 0.5f; p.ceilingDb = -1.0f;
+        auto src = sine (sr, 2.0, 200.0f, 4.0f);
+        src.setSample (0, 1000, std::numeric_limits<float>::quiet_NaN());
+        src.setSample (1, 2000, std::numeric_limits<float>::infinity());
+        auto r = render (p, layouts[4].get(), src, sr, 8);
+        const float pk = peak (r.out);
+        check (finite (r.out) && pk <= juce::Decibels::decibelsToGain (-1.0f) + 1e-5f,
+               "Safety: +24 dB input, NaN and Inf: output finite, peak " + juce::String (juce::Decibels::gainToDecibels (pk), 2) + " dBFS (ceiling -1)");
+    }
+
+    // 5. Swarm: 256 agents, 7th-order Ambisonics (64 ch), moving, room on; cost and level
+    {
+        migr::Params p;
+        p.swarmOn = true; p.agents = 256; p.leadOn = false; p.pathMode = migr::PathOrbit; p.speed = 6.0f; p.dist = 8.0f;
+        p.pitchJitter = 200.0f; p.density = 0.7f; p.swarmSource = migr::SrcGrains; p.grainMs = 90.0f;
+        auto src = chirps (sr, 4.0);
+        auto r = render (p, layouts[26].get(), src, sr, 64);
+        const double rt = r.seconds / 4.0;
+        check (finite (r.out) && peak (r.out) > 0.001f && peak (r.out) < 1.0f,
+               "Swarm 256 agents, 7th-order Ambisonics: peak " + juce::String (juce::Decibels::gainToDecibels (peak (r.out)), 1)
+               + " dBFS, CPU " + juce::String (rt * 100.0, 1) + " % of real time (one core)");
+        juce::AudioBuffer<float> foa (4, r.out.getNumSamples());
+        for (int c = 0; c < 4; ++c) foa.copyFrom (c, 0, r.out, c, 0, r.out.getNumSamples());
+        write (foa, sr, "migrations_swarm_foa_ambix.wav");
+
+        p.agents = 96; p.swarmSource = migr::SrcLive; p.density = 1.0f; p.leadOn = true;
+        auto r2 = render (p, layouts[1].get(), src, sr, 2);
+        check (finite (r2.out) && peak (r2.out) > 0.001f, "Swarm 96 agents, binaural: CPU " + juce::String (r2.seconds / 4.0 * 100.0, 1) + " % of real time");
+        write (r2.out, sr, "migrations_swarm_binaural.wav");
+
+        auto r3 = render (p, layouts[18].get(), src, sr, 64);
+        check (finite (r3.out), "Swarm 96 agents, dome 64: CPU " + juce::String (r3.seconds / 4.0 * 100.0, 1) + " % of real time");
+    }
+
+    // 6. Determinism: same result whatever the host block size
+    {
+        migr::Params p;
+        p.swarmOn = true; p.agents = 40; p.pathMode = migr::PathFigure8; p.speed = 7.0f; p.density = 0.6f;
+        p.pitchJitter = 50.0f; p.swarmSource = migr::SrcGrains;
+        std::vector<migr::PathPoint> pts { { -5, 5, 0 }, { 5, 5, 1 }, { 5, -5, 0 }, { -5, -5, -1 } };
+        auto src = chirps (sr, 3.0);
+        auto a = render (p, layouts[5].get(), src, sr, 8, 256, true);
+        auto b = render (p, layouts[5].get(), src, sr, 8, 300, true);
+        float diff = 0.0f;
+        for (int c = 0; c < 8; ++c)
+            for (int i = 0; i < a.out.getNumSamples(); ++i) diff = juce::jmax (diff, std::abs (a.out.getSample (c, i) - b.out.getSample (c, i)));
+        check (diff == 0.0f, "Same output with 256- and 300-sample blocks (max difference " + juce::String (diff) + ")");
+
+        p.swarmOn = false; p.pathMode = migr::PathDrawn; p.speed = 10.0f;
+        auto d = render (p, layouts[5].get(), src, sr, 8, 256, true, &pts);
+        check (finite (d.out) && peak (d.out) > 0.01f, "Drawn path plays");
+        write (d.out, sr, "migrations_drawn_ring8.wav");
+    }
+
+    // 7. Room: reflections and reverb add a tail
+    {
+        migr::Params p;
+        p.reflDb = -6.0f; p.revDb = -6.0f; p.roomDecay = 2.0f;
+        juce::AudioBuffer<float> click (2, (int) (sr * 3));
+        click.clear();
+        click.setSample (0, 100, 0.8f); click.setSample (1, 100, 0.8f);
+        auto r = render (p, layouts[0].get(), click, sr, 2);
+        const float tail = rms (r.out, 0, (int) (0.3 * sr), (int) (0.5 * sr));
+        check (tail > 1e-4f && finite (r.out), "Room: tail level after 300 ms " + juce::String (juce::Decibels::gainToDecibels (tail), 1) + " dB");
+    }
+
+    std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures, failures == 1 ? "" : "s");
+    return failures == 0 ? 0 : 1;
+}

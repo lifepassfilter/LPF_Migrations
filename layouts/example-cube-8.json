@@ -1,0 +1,14 @@
+{
+  "name": "Cube 4 + 4",
+  "speakers": [
+    { "channel": 1, "name": "FL",  "az": -45,  "el": 0,  "distance": 2.0 },
+    { "channel": 2, "name": "FR",  "az": 45,   "el": 0,  "distance": 2.0 },
+    { "channel": 3, "name": "RR",  "az": 135,  "el": 0,  "distance": 2.4 },
+    { "channel": 4, "name": "RL",  "az": -135, "el": 0,  "distance": 2.4 },
+    { "channel": 5, "name": "TFL", "az": -45,  "el": 40, "distance": 2.2 },
+    { "channel": 6, "name": "TFR", "az": 45,   "el": 40, "distance": 2.2 },
+    { "channel": 7, "name": "TRR", "az": 135,  "el": 40, "distance": 2.6, "trim": -1.5 },
+    { "channel": 8, "name": "TRL", "az": -135, "el": 40, "distance": 2.6, "trim": -1.5 },
+    { "channel": 9, "name": "SUB", "lfe": true }
+  ]
+}

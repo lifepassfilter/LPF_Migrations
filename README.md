@@ -1,0 +1,197 @@
+# Migrations — spatialiser, Doppler paths and sound swarms, from stereo to 64 channels
+
+A JUCE plugin (VST3 / AU / Standalone) that places and moves your sound around the listener,
+with **Doppler, distance and a virtual room**, and turns it into a **swarm of up to 256 copies**
+that fly like a flock, walk like a crowd or buzz like insects. Output goes from stereo and
+binaural headphones up to **64 channels**: rings, domes, 5.1 to 9.1.6, Ambisonics up to 7th order,
+or your own speaker layout.
+
+By **Life Pass Filter** — [lifepassfilter.com](https://lifepassfilter.com).
+In your host it appears as **Migrations (Life Pass Filter)**.
+
+![Scene](screenshot-scene.png)
+
+Version 0.1: the first working version. See *Not built yet* at the end.
+
+## Download
+
+Every push to `main` builds Windows and macOS on GitHub Actions and publishes a release:
+[latest release](../../releases/latest).
+
+- `LPF-Migrations-Windows.zip`: `Migrations.vst3` and the standalone `Migrations.exe`
+- `LPF-Migrations-macOS.zip`: VST3, AU (`.component`) and standalone `.app`, universal (Apple Silicon + Intel)
+
+## Install
+
+The binaries are not signed.
+
+**Windows**
+1. Right-click the zip → *Properties* → tick *Unblock* → OK, then extract.
+2. Copy `Migrations.vst3` to `C:\Program Files\Common Files\VST3\`.
+3. In Reaper: *Options → Preferences → Plug-ins → VST → Re-scan*.
+
+**macOS**
+1. Copy the `.vst3` to `~/Library/Audio/Plug-Ins/VST3/` and the `.component` to `~/Library/Audio/Plug-Ins/Components/`.
+2. Remove the quarantine flag:
+   ```bash
+   xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"Migrations.vst3"
+   xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Migrations.component"
+   ```
+3. Rescan plugins in your host.
+
+**Channels in Reaper:** set the track to the number of channels the format needs
+(*Route → Track channels*). The plugin's outputs 1-64 go straight to the track channels.
+The *Output & Safety* view tells you how many channels the format needs and warns you when the track is too narrow.
+
+## The three views
+
+### Scene — place and move one sound
+
+![Scene](screenshot-scene.png)
+
+- **Top view**: you are in the middle, front is up. Drag the orange sound to set its direction and
+  distance; Alt-drag (or right-drag) for height; mouse wheel for distance. Arrow keys and Page Up / Page Down also work.
+  The squares are the speakers of the current output format (filled ones are below ear level).
+- **Side view** (below): drag up or down to set the height.
+- **Paths**: *Free* (you place it), *Orbit* (circles you at the set distance), *Pass-by* (a straight line passing
+  at the set distance, like a car), *Figure 8*, *Random walk* (seeded, loops smoothly), *Drawn* (click up to 16 points;
+  drag to move, Alt-drag for height, double-click to delete; a loop or there-and-back).
+  **Speed** is in metres per second along the path, whatever its shape. **Sync** locks one trip to ½ bar … 16 bars;
+  while the song plays, the movement repeats exactly.
+- **Shape**: *Width* spreads the sound over an angle (a stereo input is spread left / right), *Focus* blurs the direction,
+  *Near-field* adds low end when the sound comes closer than 1 m.
+- **Motion / Doppler**: the lead is read from a delay line whose length follows the distance (343 m/s),
+  so moving sounds change pitch exactly as they would in air; *Doppler amount* scales this. *Air* darkens far sounds,
+  *Distance law* sets how fast the level falls (1 = natural), *Occlusion* muffles the sound as if something stood in the way.
+  A jump (transport move, path change) fades out and in instead of sweeping the pitch.
+- **Room**: a shoe-box room around you gives six early reflections (walls, floor, ceiling) placed in space, plus a
+  16-line feedback delay network for the diffuse tail, spread over every output. Presets: dry, small room, studio,
+  medium and large hall, cathedral, forest, open field.
+
+### Swarm — crowds, flocks, insects
+
+![Swarm](screenshot-swarm.png)
+
+- Up to **256 agents** copy your sound and fly around the lead (they follow its path). Each agent has its own
+  direction, distance, Doppler pitch, air absorption, delay, detune and level.
+- **Behaviours**: Murmuration (a starling flock), Crowd, Insects, Rain, Choir set every swarm control to a starting point.
+- **Flocking** (boids): *Cohesion* (stay together), *Separation* (keep apart), *Alignment* (fly the same way),
+  *Wander* (free movement), *Attraction* (follow the centre), *Height* (flat layer to full 3D), *Spread* (size in metres).
+- **Variation**: *Pitch jitter* (cents), *Time spread* (each agent plays a little later), *Level spread*,
+  *Density* (how many agents sound at once; below 100 % they speak in short calls of *Event length*).
+- **Source**: *Live input* (each agent plays what comes in, delayed and detuned) or *Grains from input*
+  (each call picks a short piece from the last seconds).
+- Everything is seeded: the same *Seed* and settings give the same swarm, so renders repeat.
+- The level is balanced for the number of agents. *Keep lead source* also plays the original at the centre.
+
+### Output & Safety
+
+![Output](screenshot-output.png)
+
+| Group | Formats | Channels |
+|---|---|---|
+| Stereo and headphones | Stereo; Binaural (32 virtual speakers through a head model: time and level differences, head shadow, height and front/back tilt) | 2 |
+| Rings | 4, 5, 6, 8, 12, 16, 24, 32, 48, 64 speakers (channel 1 at the front, or 1 and 2 either side of it) | 4 – 64 |
+| Surround and Atmos beds | 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 (SMPTE / Dolby channel order; optional LFE feed) | 6 – 16 |
+| Domes and spheres | Dome 16 / 8 / 4, Dome 32 / 20 / 12, Sphere 64 | 28, 64, 64 |
+| Ambisonics | 1st to 7th order, AmbiX (ACN order, SN3D normalisation) | 4 – 64 |
+| Your own speakers | Load a JSON layout (see below), up to 64 channels, with delay and level alignment | up to 64 |
+
+Speaker layouts use VBAP (amplitude panning over speaker triangles). Domes get a hidden speaker below
+(and above when there is none), shared out to their neighbours, so every direction works.
+With Ambisonics, add your usual decoder after Migrations (binaural or speakers). If the track is narrower
+than an Ambisonics format, you still get a valid lower order.
+
+**Custom layouts**: *Load layout…* reads either
+
+- Migrations JSON (example in `layouts/example-cube-8.json`):
+  `{"name": "...", "speakers": [{"channel": 1, "az": -45, "el": 0, "distance": 2.0, "trim": 0, "name": "FL"}, {"channel": 9, "lfe": true}]}`
+  (azimuth clockwise in degrees, 0 = front; `imaginary: true` for a virtual speaker whose signal is shared out), or
+- an IEM AllRADecoder / SimpleDecoder layout file (`LoudspeakerLayout`, counter-clockwise azimuth, imaginary speakers and
+  `Channel` numbers are read).
+
+Speakers at different distances are time- and level-aligned to the farthest one. *Save layout…* writes the current layout.
+
+**Safety** (same approach as Facet, Sediments and Conversations):
+
+- **Ceiling**: a look-ahead limiter linked over all channels (64 samples, reported to the host as latency),
+  then a soft clipper and a hard clamp: the output never goes above the ceiling.
+- **NaN / Inf guard** (always on): bad input samples are ignored; if a number goes wrong inside, the block is silenced
+  and the engine restarts cleanly with a fade-in. The status shows how many times it happened.
+- **DC blocker**, **fade-in** (0.3 s on load and after a panic), smooth fades when you change the output format.
+- **Doppler limits**: the delay can change by at most 0.75 sample per sample (pitch between 0.25× and 4×), and
+  jumps fade instead of sweeping.
+- **PANIC** (footer): fades every output to silence, clears the room and the swarm, then fades back in.
+- **CPU guard**: if a block takes more than the set share of its time, the swarm plays fewer agents until things calm down.
+- **Mute when the track is too narrow** (optional): silence instead of playing only the first channels.
+- No memory is allocated on the audio thread. Layouts are built on the message thread and swapped safely.
+
+## Interface & accessibility
+
+"Observatory" look: dark and precise, cyan for space and speakers, orange for movement.
+Accessibility comes first, with the same approach as Conversations, Sediments and Facet:
+
+- **Display panel** (`Display` or **D**): 4 themes (Observatory dark, Daylight, High contrast, Night),
+  3 palettes (cyan / orange — safe for red-green colour blindness —, blue / yellow, monochrome),
+  fonts (Atkinson Hyperlegible, OpenDyslexic, system font), size 100 to 150 %, styled or plain headings,
+  reduced motion, hints bar. Saved per user and shared by every Migrations window.
+- **Colour is never the only cue**: sounds below ear level are hollow, speakers below are filled, toggles show a filled square,
+  slider thumbs are squares, warnings are written in words.
+- **Hints bar**: one plain sentence for the control under the mouse or keyboard focus.
+- **Full keyboard control**: Tab / Shift+Tab; arrows adjust (Shift = fine); Page Up/Down; Home/End; 1, 2, 3 = views;
+  H or F1 = help; D = display; Esc closes panels. The scene: arrows = direction and distance, Page Up/Down = height.
+- **Screen readers**: every control has a title and a description; the scene describes where the sound is in words
+  ("Sound 35 degrees right, 8.4 metres away, 12 degrees up").
+- **Quick start** panel on first launch. **A / B** compare in the header.
+
+Fonts (SIL Open Font License, see `licenses`): Atkinson Hyperlegible, OpenDyslexic, Space Grotesk.
+
+**Reaper tip:** to use the keyboard shortcuts in the plugin window, enable *Send all keyboard input to plug-in*
+in the FX window's `+` menu.
+
+## Build from source
+
+Windows: Visual Studio 2022 ("Desktop development with C++") and Git. macOS: Xcode and CMake.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release                # downloads JUCE 8.0.4
+# or: cmake -B build -DJUCE_DIR=/path/to/JUCE
+cmake --build build --config Release
+```
+
+The plugin ends up in `build/LPF_Migrations_artefacts/Release/`.
+
+Offline test (formats and energy, VBAP and AmbiX conventions, Doppler pitch on a pass-by, binaural level difference,
+the safety stage with +24 dB, NaN and Inf input, a 256-agent swarm in 64-channel Ambisonics, bit-identical results
+whatever the block size, the room tail):
+
+```bash
+cmake -B build -DMIGR_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+`MigrationsRenderTest --bench` prints a rough CPU breakdown. `-DMIGR_BUILD_SNAPSHOT=ON` builds a tool that renders
+the three views to PNG.
+
+## CPU
+
+Measured on a slow cloud CPU, one core, 48 kHz: lead + room ≈ 7 %; 96 agents binaural ≈ 25 %;
+256 agents into 7th-order Ambisonics ≈ 47 %. A desktop CPU is usually 2 to 3 times faster.
+Pitch jitter costs the most per agent (two moving read heads); *Per-agent Doppler* off and fewer agents save CPU.
+The CPU guard thins the swarm automatically when needed.
+
+## Not built yet (next versions)
+
+- HRTF from SOFA files for the binaural output (v0.1 uses a head model), and a binaural monitor for every format.
+- Several lead sources, MIDI learn, preset browser.
+- A swarm from a folder of samples; agents with exact (non-bed) panning in Ambisonics.
+- Editing speaker positions directly in the table.
+
+## License
+
+© 2026 Antoine Boucherikha (Life Pass Filter). Migrations is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License, version 3 (see `LICENSE`). It comes with no warranty.
+
+It is built with JUCE (used under AGPLv3) and other open-source components listed in `THIRD_PARTY_NOTICES.md`.
+Every release zip includes these files.

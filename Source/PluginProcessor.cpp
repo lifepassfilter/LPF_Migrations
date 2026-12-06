@@ -1,0 +1,434 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace migr;
+
+namespace
+{
+    using APF = juce::AudioParameterFloat;
+    using APC = juce::AudioParameterChoice;
+    using APB = juce::AudioParameterBool;
+    using API = juce::AudioParameterInt;
+    using NR  = juce::NormalisableRange<float>;
+
+    NR skewed (float lo, float hi, float centre, float step = 0.0f)
+    {
+        NR r (lo, hi, step);
+        r.setSkewForCentre (centre);
+        return r;
+    }
+    juce::ParameterID pid (const juce::String& s) { return { s, 1 }; }
+
+    juce::AudioParameterFloatAttributes unit (const juce::String& u, int decimals = 1)
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withLabel (u)
+            .withStringFromValueFunction ([u, decimals] (float v, int)
+            {
+                const bool deg = u == juce::String (juce::CharPointer_UTF8 ("\xc2\xb0"));
+                return juce::String (v, decimals) + (u.isEmpty() ? juce::String() : (deg ? u : " " + u));
+            });
+    }
+    juce::AudioParameterFloatAttributes percent()
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withLabel ("%")
+            .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v * 100.0f)) + " %"; });
+    }
+    juce::AudioParameterFloatAttributes decibels (bool offAtMin = false)
+    {
+        return juce::AudioParameterFloatAttributes()
+            .withLabel ("dB")
+            .withStringFromValueFunction ([offAtMin] (float v, int)
+            {
+                if (offAtMin && v <= -59.5f) return juce::String ("Off");
+                return (v > 0 ? "+" : "") + juce::String (v, 1) + " dB";
+            });
+    }
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createLayout()
+{
+    std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
+    auto add = [&p] (auto* x) { p.emplace_back (x); };
+
+    // lead source
+    add (new APF (pid ("az"), "Azimuth", NR (-180.0f, 180.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
+    add (new APF (pid ("el"), "Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
+    add (new APF (pid ("dist"), "Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 3.0f, unit ("m", 1)));
+    add (new APF (pid ("width"), "Width", NR (0.0f, 180.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
+    add (new APF (pid ("focus"), "Focus", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
+    add (new APF (pid ("nearField"), "Near-field Boost", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
+    add (new APB (pid ("leadOn"), "Lead Source", true));
+    add (new APF (pid ("leadDb"), "Lead Level", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
+
+    // motion
+    add (new APC (pid ("pathMode"), "Path", pathModeNames(), PathFree));
+    add (new APF (pid ("speed"), "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
+    add (new APF (pid ("pathSize"), "Path Size", skewed (1.0f, 200.0f, 20.0f, 0.1f), 20.0f, unit ("m", 1)));
+    add (new APF (pid ("smoothing"), "Smoothing", skewed (5.0f, 1000.0f, 80.0f, 1.0f), 60.0f, unit ("ms", 0)));
+    add (new APB (pid ("reverse"), "Reverse", false));
+    add (new APB (pid ("sync"), "Sync to Host", false));
+    add (new APC (pid ("syncDiv"), "Cycle Length", syncNames(), 1));
+    add (new APB (pid ("loopDrawn"), "Drawn Path Loops", true));
+
+    // distance & Doppler
+    add (new APB (pid ("doppler"), "Doppler", true));
+    add (new APF (pid ("dopplerAmount"), "Doppler Amount", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
+    add (new APB (pid ("airAbs"), "Air Absorption", true));
+    add (new APF (pid ("distLaw"), "Distance Law", NR (0.0f, 2.0f, 0.01f), 1.0f, unit ("", 2)));
+    add (new APF (pid ("occlusion"), "Occlusion", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+
+    // room
+    add (new APF (pid ("roomSize"), "Room Size", skewed (3.0f, 60.0f, 14.0f, 0.1f), 14.0f, unit ("m", 1)));
+    add (new APF (pid ("roomDecay"), "Decay", skewed (0.1f, 12.0f, 1.5f, 0.01f), 1.4f, unit ("s", 2)));
+    add (new APF (pid ("roomDamp"), "Damping", NR (0.0f, 1.0f, 0.001f), 0.4f, percent()));
+    add (new APF (pid ("reflDb"), "Reflections", NR (-60.0f, 0.0f, 0.1f), -14.0f, decibels (true)));
+    add (new APF (pid ("revDb"), "Reverb", NR (-60.0f, 0.0f, 0.1f), -22.0f, decibels (true)));
+
+    // swarm
+    add (new APB (pid ("swarmOn"), "Swarm", false));
+    add (new API (pid ("agents"), "Agents", 1, kMaxAgents, 48));
+    add (new APF (pid ("spread"), "Spread", skewed (0.5f, 100.0f, 10.0f, 0.1f), 8.0f, unit ("m", 1)));
+    add (new APF (pid ("swarmSpeed"), "Swarm Speed", skewed (0.0f, 30.0f, 5.0f, 0.01f), 4.0f, unit ("m/s", 1)));
+    add (new APF (pid ("cohesion"), "Cohesion", NR (0.0f, 1.0f, 0.001f), 0.5f, percent()));
+    add (new APF (pid ("separation"), "Separation", NR (0.0f, 1.0f, 0.001f), 0.4f, percent()));
+    add (new APF (pid ("alignment"), "Alignment", NR (0.0f, 1.0f, 0.001f), 0.6f, percent()));
+    add (new APF (pid ("wander"), "Wander", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
+    add (new APF (pid ("attract"), "Attraction", NR (0.0f, 1.0f, 0.001f), 0.5f, percent()));
+    add (new APF (pid ("height"), "Height", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
+    add (new APF (pid ("pitchJitter"), "Pitch Jitter", skewed (0.0f, 1200.0f, 100.0f, 0.1f), 20.0f, unit ("ct", 0)));
+    add (new APF (pid ("timeSpread"), "Time Spread", skewed (0.0f, 2000.0f, 200.0f, 0.1f), 200.0f, unit ("ms", 0)));
+    add (new APF (pid ("levelSpread"), "Level Spread", NR (0.0f, 24.0f, 0.1f), 6.0f, unit ("dB", 1)));
+    add (new APF (pid ("density"), "Density", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
+    add (new APF (pid ("grainMs"), "Event Length", skewed (10.0f, 1000.0f, 150.0f, 0.1f), 180.0f, unit ("ms", 0)));
+    add (new APC (pid ("swarmSource"), "Swarm Source", swarmSourceNames(), SrcLive));
+    add (new APB (pid ("agentDoppler"), "Per-agent Doppler", true));
+    add (new API (pid ("seed"), "Seed", 1, 999, 1));
+    add (new APF (pid ("swarmDb"), "Swarm Level", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
+
+    // output & safety
+    juce::StringArray outs;
+    for (int i = 0; i < Spatial::numOutputChoices; ++i) outs.add (Spatial::outputNames[i]);
+    add (new APC (pid ("output"), "Output Format", outs, 0));
+    add (new APB (pid ("frontCentre"), "Ring Starts at Front Centre", false));
+    add (new APB (pid ("lfe"), "Feed LFE", false));
+    add (new APF (pid ("outDb"), "Output", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
+    add (new APF (pid ("ceiling"), "Ceiling", NR (-12.0f, 0.0f, 0.1f), -0.3f, decibels()));
+    add (new APB (pid ("softClip"), "Soft Clipper", true));
+    add (new APB (pid ("dcBlock"), "DC Blocker", true));
+    add (new APB (pid ("muteMismatch"), "Mute When Track Too Narrow", false));
+    add (new APB (pid ("fadeIn"), "Fade In on Load", true));
+    add (new APF (pid ("cpuGuard"), "CPU Guard", NR (30.0f, 100.0f, 1.0f), 70.0f, unit ("%", 0)));
+    add (new APB (pid ("autoThin"), "Thin Swarm When CPU Is High", true));
+
+    return { p.begin(), p.end() };
+}
+
+juce::StringArray MigrationsProcessor::roomPresetNames()
+{
+    return { "Dry (no room)", "Small room", "Studio", "Medium hall", "Large hall", "Cathedral", "Forest", "Open field" };
+}
+
+juce::StringArray MigrationsProcessor::swarmPresetNames()
+{
+    return { "Murmuration", "Crowd", "Insects", "Rain", "Choir" };
+}
+
+//==============================================================================
+MigrationsProcessor::MigrationsProcessor()
+    : AudioProcessor (BusesProperties()
+                          .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::discreteChannels (Spatial::maxChannels), true)),
+      apvts (*this, nullptr, "MIGRATIONS", createLayout())
+{
+    refreshLayout (true);
+    startTimerHz (20);
+}
+
+MigrationsProcessor::~MigrationsProcessor()
+{
+    stopTimer();
+}
+
+bool MigrationsProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    // any output width from 1 to 64 channels; the format uses what the track has
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out.isDisabled() || out.size() > Spatial::maxChannels) return false;
+    const auto in = layouts.getMainInputChannelSet();
+    return in.isDisabled() || in == juce::AudioChannelSet::stereo() || in == juce::AudioChannelSet::mono();
+}
+
+void MigrationsProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    setLatencySamples (kLookahead);
+    blockSeconds = juce::jmax (1, samplesPerBlock) / juce::jmax (1.0, sampleRate);
+    readParams (params);
+    engine.prepare (sampleRate, samplesPerBlock);
+}
+
+//==============================================================================
+void MigrationsProcessor::readParams (Params& p) const
+{
+    auto f = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+    auto i = [&f]   (const char* id) { return (int) std::lround (f (id)); };
+    auto b = [&f]   (const char* id) { return f (id) > 0.5f; };
+
+    p.az = f ("az"); p.el = f ("el"); p.dist = f ("dist"); p.width = f ("width"); p.focus = f ("focus");
+    p.nearField = f ("nearField"); p.leadOn = b ("leadOn"); p.leadDb = f ("leadDb");
+    p.pathMode = i ("pathMode"); p.speed = f ("speed"); p.pathSize = f ("pathSize"); p.smoothingMs = f ("smoothing");
+    p.reverse = b ("reverse"); p.sync = b ("sync"); p.syncIndex = i ("syncDiv"); p.loopDrawn = b ("loopDrawn");
+    p.doppler = b ("doppler"); p.dopplerAmount = f ("dopplerAmount"); p.airAbs = b ("airAbs");
+    p.distLaw = f ("distLaw"); p.occlusion = f ("occlusion");
+    p.roomSize = f ("roomSize"); p.roomDecay = f ("roomDecay"); p.roomDamp = f ("roomDamp");
+    p.reflDb = f ("reflDb"); p.revDb = f ("revDb");
+    p.swarmOn = b ("swarmOn"); p.agents = i ("agents"); p.spread = f ("spread"); p.swarmSpeed = f ("swarmSpeed");
+    p.cohesion = f ("cohesion"); p.separation = f ("separation"); p.alignment = f ("alignment");
+    p.wander = f ("wander"); p.attract = f ("attract"); p.height = f ("height");
+    p.pitchJitter = f ("pitchJitter"); p.timeSpreadMs = f ("timeSpread"); p.levelSpreadDb = f ("levelSpread");
+    p.density = f ("density"); p.grainMs = f ("grainMs"); p.swarmSource = i ("swarmSource");
+    p.agentDoppler = b ("agentDoppler"); p.seed = i ("seed"); p.swarmDb = f ("swarmDb");
+    p.outDb = f ("outDb"); p.ceilingDb = f ("ceiling"); p.softClip = b ("softClip"); p.dcBlock = b ("dcBlock");
+    p.lfe = b ("lfe"); p.muteMismatch = b ("muteMismatch"); p.fadeIn = b ("fadeIn");
+    p.agentLimit = b ("autoThin") ? agentLimit.load() : kMaxAgents;
+}
+
+void MigrationsProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    midi.clear();
+    const auto t0 = juce::Time::getHighResolutionTicks();
+
+    readParams (params);
+    Transport tr;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            tr.playing = pos->getIsPlaying();
+            if (auto t = pos->getTimeInSeconds()) { tr.hasTime = true; tr.timeSec = *t; }
+            if (auto q = pos->getPpqPosition())   { tr.hasPpq = true; tr.ppq = *q; }
+            if (auto b = pos->getBpm())           tr.bpm = *b;
+            if (auto ts = pos->getTimeSignature()) { tr.numerator = ts->numerator; tr.denominator = ts->denominator; }
+        }
+
+    engine.process (buffer, getTotalNumInputChannels(), tr, params);
+
+    // CPU guard: when a block takes too long, play fewer agents; give them back slowly
+    const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+    const double blockSec = buffer.getNumSamples() / juce::jmax (1.0, getSampleRate());
+    const float load = (float) (used / juce::jmax (1e-6, blockSec));
+    cpuLoad.store (cpuLoad.load() * 0.9f + load * 0.1f);
+    const float guard = apvts.getRawParameterValue ("cpuGuard")->load() / 100.0f;
+    int lim = agentLimit.load();
+    if (guard < 0.995f && cpuLoad.load() > guard)            lim = juce::jmax (8, (int) ((float) lim * 0.9f));
+    else if (cpuLoad.load() < guard * 0.6f || guard >= 0.995f) lim = juce::jmin (kMaxAgents, lim + 2);
+    agentLimit.store (lim);
+}
+
+//==============================================================================
+void MigrationsProcessor::refreshLayout (bool force)
+{
+    const juce::ScopedLock sl (layoutLock);
+    const int choice = (int) std::lround (apvts.getRawParameterValue ("output")->load());
+    const bool fc = apvts.getRawParameterValue ("frontCentre")->load() > 0.5f;
+    const int key = choice * 2 + (fc ? 1 : 0);
+    if (! force && key == layoutKey && (choice != Spatial::outputCustom || builtCustomVersion == customVersion)) return;
+    layoutKey = key;
+
+    const Spatial::Layout* l = nullptr;
+    if (choice == Spatial::outputCustom)
+    {
+        if (builtCustomVersion != customVersion || customLayouts.empty())
+        {
+            std::string err;
+            std::shared_ptr<const Spatial::Layout> c;
+            if (! customSp.empty()) c = Spatial::buildCustom (customSp, customLayoutName.toStdString(), err);
+            if (c == nullptr)
+            {
+                // nothing loaded yet: a placeholder ring of 8 so the plugin keeps working
+                auto ring = Spatial::build (5, fc);
+                c = ring;
+            }
+            customLayouts.push_back (c);
+            builtCustomVersion = customVersion;
+        }
+        l = customLayouts.back().get();
+    }
+    else
+    {
+        auto& slot = layoutCache[key];
+        if (slot == nullptr) slot = Spatial::build (choice, fc);
+        l = slot.get();
+    }
+    shownLayout = l;
+    engine.setLayout (l);
+}
+
+void MigrationsProcessor::timerCallback()
+{
+    refreshLayout (false);
+}
+
+void MigrationsProcessor::setParam (const juce::String& id, float plain)
+{
+    if (auto* p = apvts.getParameter (id))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 (plain));
+        p->endChangeGesture();
+    }
+}
+
+void MigrationsProcessor::applyRoomPreset (int i)
+{
+    struct R { float size, decay, damp, refl, rev; };
+    static const R r[] = {
+        { 14, 1.4f, 0.4f, -60, -60 },    // dry
+        { 5, 0.45f, 0.5f, -9, -24 },     // small room
+        { 8, 0.7f, 0.6f, -12, -26 },     // studio
+        { 18, 1.6f, 0.4f, -12, -18 },    // medium hall
+        { 32, 2.8f, 0.35f, -14, -15 },   // large hall
+        { 50, 6.0f, 0.3f, -16, -12 },    // cathedral
+        { 40, 0.9f, 0.85f, -22, -20 },   // forest: few reflections, soft diffuse tail
+        { 60, 0.3f, 0.9f, -30, -40 },    // open field: ground reflection only, nearly dry
+    };
+    const auto& x = r[juce::jlimit (0, 7, i)];
+    setParam ("roomSize", x.size); setParam ("roomDecay", x.decay); setParam ("roomDamp", x.damp);
+    setParam ("reflDb", x.refl); setParam ("revDb", x.rev);
+}
+
+void MigrationsProcessor::applySwarmPreset (int i)
+{
+    struct S { float agents, spread, speed, coh, sep, ali, wan, att, height, pitch, time, level, dens, grain; int src; };
+    static const S s[] = {
+        { 96, 14, 8, 0.7f, 0.35f, 0.85f, 0.25f, 0.5f, 0.45f, 30, 150, 6, 1.0f, 180, SrcLive },     // murmuration
+        { 64, 10, 1.2f, 0.2f, 0.8f, 0.1f, 0.6f, 0.3f, 0.05f, 150, 1200, 9, 0.8f, 600, SrcGrains }, // crowd
+        { 128, 3, 6, 0.4f, 0.5f, 0.2f, 1.0f, 0.7f, 0.8f, 400, 80, 12, 0.6f, 60, SrcGrains },      // insects
+        { 200, 20, 0.5f, 0.0f, 1.0f, 0.0f, 0.2f, 0.2f, 0.9f, 600, 1500, 18, 0.25f, 25, SrcGrains }, // rain
+        { 24, 6, 0.3f, 0.5f, 0.9f, 0.3f, 0.2f, 0.6f, 0.1f, 15, 40, 3, 1.0f, 400, SrcLive },       // choir
+    };
+    const auto& x = s[juce::jlimit (0, 4, i)];
+    setParam ("agents", x.agents); setParam ("spread", x.spread); setParam ("swarmSpeed", x.speed);
+    setParam ("cohesion", x.coh); setParam ("separation", x.sep); setParam ("alignment", x.ali);
+    setParam ("wander", x.wan); setParam ("attract", x.att); setParam ("height", x.height);
+    setParam ("pitchJitter", x.pitch); setParam ("timeSpread", x.time); setParam ("levelSpread", x.level);
+    setParam ("density", x.dens); setParam ("grainMs", x.grain); setParam ("swarmSource", (float) x.src);
+    setParam ("swarmOn", 1.0f);
+}
+
+void MigrationsProcessor::switchAB (int slot)
+{
+    slot = juce::jlimit (0, 1, slot);
+    if (slot == ab) return;
+    abState[ab] = apvts.copyState();
+    if (abState[slot].isValid()) apvts.replaceState (abState[slot].createCopy());
+    ab = slot;
+}
+
+void MigrationsProcessor::setPath (const std::vector<PathPoint>& pts)
+{
+    pathPoints = pts;
+    if ((int) pathPoints.size() > kMaxPathPoints) pathPoints.resize ((size_t) kMaxPathPoints);
+    for (auto& q : pathPoints)
+    {
+        q.x = juce::jlimit (-200.0f, 200.0f, std::isfinite (q.x) ? q.x : 0.0f);
+        q.y = juce::jlimit (-200.0f, 200.0f, std::isfinite (q.y) ? q.y : 0.0f);
+        q.z = juce::jlimit (-100.0f, 100.0f, std::isfinite (q.z) ? q.z : 0.0f);
+    }
+    engine.setPath (pathPoints);
+}
+
+bool MigrationsProcessor::loadCustomLayout (const juce::File& f, juce::String& error)
+{
+    if (! f.existsAsFile() || f.getSize() > 1000000) { error = "File missing or too big."; return false; }
+    std::vector<Spatial::Speaker> sp;
+    std::string name, err;
+    if (! Spatial::parseLayoutJson (f.loadFileAsString().toStdString(), sp, name, err)) { error = err; return false; }
+    auto test = Spatial::buildCustom (sp, name, err);
+    if (test == nullptr) { error = err; return false; }
+    {
+        const juce::ScopedLock sl (layoutLock);
+        customSp = sp;
+        customLayoutName = name.empty() ? f.getFileNameWithoutExtension() : juce::String (name);
+        ++customVersion;
+    }
+    setParam ("output", (float) Spatial::outputCustom);
+    refreshLayout (true);
+    return true;
+}
+
+bool MigrationsProcessor::saveCustomLayout (const juce::File& f) const
+{
+    std::vector<Spatial::Speaker> sp = customSp;
+    if (sp.empty() && shownLayout != nullptr)
+    {
+        for (auto& s : shownLayout->speakers) sp.push_back (s);
+        if (shownLayout->lfeChannel >= 0) { Spatial::Speaker l; l.lfe = true; l.channel = shownLayout->lfeChannel; sp.push_back (l); }
+    }
+    return f.replaceWithText (Spatial::layoutToJson (sp, customLayoutName.isEmpty() ? std::string ("Layout") : customLayoutName.toStdString()));
+}
+
+//==============================================================================
+void MigrationsProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    auto state = apvts.copyState();
+    state.removeChild (state.getChildWithName ("PATH"), nullptr);
+    state.removeChild (state.getChildWithName ("CUSTOM"), nullptr);
+    juce::ValueTree path ("PATH");
+    for (auto& q : pathPoints)
+    {
+        juce::ValueTree pt ("P");
+        pt.setProperty ("x", q.x, nullptr); pt.setProperty ("y", q.y, nullptr); pt.setProperty ("z", q.z, nullptr);
+        path.appendChild (pt, nullptr);
+    }
+    state.appendChild (path, nullptr);
+    const juce::ScopedLock sl (layoutLock);
+    if (! customSp.empty())
+    {
+        juce::ValueTree c ("CUSTOM");
+        c.setProperty ("json", juce::String (Spatial::layoutToJson (customSp, customLayoutName.toStdString())), nullptr);
+        state.appendChild (c, nullptr);
+    }
+    state.setProperty ("version", JucePlugin_VersionString, nullptr);
+    if (auto xml = state.createXml()) copyXmlToBinary (*xml, dest);
+}
+
+void MigrationsProcessor::setStateInformation (const void* data, int size)
+{
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
+    auto tree = juce::ValueTree::fromXml (*xml);
+    std::vector<PathPoint> pts;
+    auto path = tree.getChildWithName ("PATH");
+    for (int i = 0; i < path.getNumChildren() && i < kMaxPathPoints; ++i)
+    {
+        auto pt = path.getChild (i);
+        pts.push_back ({ (float) pt.getProperty ("x", 0.0), (float) pt.getProperty ("y", 0.0), (float) pt.getProperty ("z", 0.0) });
+    }
+    auto custom = tree.getChildWithName ("CUSTOM");
+    if (custom.isValid())
+    {
+        std::vector<Spatial::Speaker> sp;
+        std::string name, err;
+        if (Spatial::parseLayoutJson (custom.getProperty ("json").toString().toStdString(), sp, name, err)
+            && Spatial::buildCustom (sp, name, err) != nullptr)
+        {
+            const juce::ScopedLock sl (layoutLock);
+            customSp = sp; customLayoutName = name; ++customVersion;
+        }
+    }
+    apvts.replaceState (tree);
+    setPath (pts);
+    refreshLayout (true);
+}
+
+juce::AudioProcessorEditor* MigrationsProcessor::createEditor()
+{
+    return new migrui::MigrationsEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new MigrationsProcessor();
+}
