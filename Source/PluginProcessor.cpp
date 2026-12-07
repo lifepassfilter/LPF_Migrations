@@ -135,11 +135,24 @@ juce::StringArray MigrationsProcessor::swarmPresetNames()
     return { "Murmuration", "Crowd", "Insects", "Rain", "Choir" };
 }
 
+// VST3 cannot describe a bus of "N discrete channels" (JUCE has no VST3 speaker
+// arrangement for it), so a host such as Reaper falls back to stereo. An Ambisonics bus
+// of the same size (or the next size up) is describable and gives the host plain
+// channels 1..N, in order. AU and the standalone app keep plain discrete channels.
+static juce::AudioChannelSet defaultOutputBus (int channels)
+{
+    if (juce::PluginHostType::getPluginLoadedAs() == juce::AudioProcessor::wrapperType_VST3)
+        for (int order = 1; order <= 7; ++order)
+            if ((order + 1) * (order + 1) >= channels)
+                return juce::AudioChannelSet::ambisonic (order);
+    return juce::AudioChannelSet::discreteChannels (channels);
+}
+
 //==============================================================================
 MigrationsProcessor::MigrationsProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
-                          .withOutput ("Output", juce::AudioChannelSet::discreteChannels (Spatial::maxChannels), true)),
+                          .withOutput ("Output", defaultOutputBus (Spatial::maxChannels), true)),
       apvts (*this, nullptr, "MIGRATIONS", createLayout())
 {
     refreshLayout (true);
@@ -153,7 +166,8 @@ MigrationsProcessor::~MigrationsProcessor()
 
 bool MigrationsProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    // any output width from 1 to 64 channels; the format uses what the track has
+    // any output width from 1 to 64 channels (VST3 gets an Ambisonics-shaped bus, see
+    // defaultOutputBus); the format uses what the host gives
     const auto out = layouts.getMainOutputChannelSet();
     if (out.isDisabled() || out.size() > Spatial::maxChannels) return false;
     const auto in = layouts.getMainInputChannelSet();

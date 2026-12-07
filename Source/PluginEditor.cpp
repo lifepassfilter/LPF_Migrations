@@ -1361,7 +1361,7 @@ void Content::timerCallback()
     String safe;
     Colour sc = t.good;
     if (Time::getMillisecondCounterHiRes() < nanShownUntil) { safe = "NUMBERS RESET"; sc = t.warn; }
-    else if (e.viewMismatch.load()) { safe = "TRACK " + String (host) + " CH, NEEDS " + String (outCh); sc = t.warn; }
+    else if (e.viewMismatch.load()) { safe = "HOST GIVES " + String (host) + " CH, NEEDS " + String (outCh); sc = t.warn; }
     else if (gr < -0.5f) { safe = "LIMITING " + String (gr, 1) + " dB"; sc = t.warn; }
     else safe = "SAFE  " + String (proc.apvts.getRawParameterValue ("ceiling")->load(), 1) + " dB";
     safeChip.setText (safe, dontSendNotification);
@@ -1384,10 +1384,10 @@ void Content::timerCallback()
         String tip;
         if (L->kind == Spatial::Kind::ambisonics) tip = "Set the track to " + String (outCh) + " channels and add an Ambisonics decoder after Migrations (AmbiX, ACN / SN3D).";
         else if (L->kind == Spatial::Kind::binaural) tip = "For headphones. Keep the track stereo. Room and distance help the sound feel outside your head.";
-        else tip = "Set the track to " + String (outCh) + " channels (Reaper: Route > Track channels). Outputs go straight to track channels 1 to " + String (outCh) + ".";
+        else tip = "Set the track to " + String (outCh) + " channels (Reaper: Route > Track channels). Outputs 1 to " + String (outCh) + " go straight to track channels 1 to " + String (outCh) + "; the other outputs stay silent.";
         trackTip.setText (tip, dontSendNotification);
         String st;
-        st << "Track channels: " << host << "   Format needs: " << outCh << "\n";
+        st << "Plugin outputs: " << host << "   Format uses: " << outCh << "\n";
         if (e.viewMismatch.load())
             st << (proc.apvts.getRawParameterValue ("muteMismatch")->load() > 0.5f ? "Muted: widen the track." : "Only channels 1 to " + String (host) + " play: widen the track.")
                << (L->kind == Spatial::Kind::ambisonics ? " (Ambisonics still works at a lower order.)" : "") << "\n";
