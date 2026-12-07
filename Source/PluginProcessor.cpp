@@ -166,10 +166,13 @@ MigrationsProcessor::~MigrationsProcessor()
 
 bool MigrationsProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    // any output width from 1 to 64 channels (VST3 gets an Ambisonics-shaped bus, see
-    // defaultOutputBus); the format uses what the host gives
+    // AU / standalone: any output width from 1 to 64 channels; VST3: the 64-channel bus only
     const auto out = layouts.getMainOutputChannelSet();
     if (out.isDisabled() || out.size() > Spatial::maxChannels) return false;
+    // VST3: keep the full-width bus. Reaper asks for stereo when the plugin is inserted; if we
+    // accepted, the plugin would stay at 2 outputs. Refusing keeps the default bus, and the
+    // host routes outputs 1..N to the track channels.
+    if (wrapperType == wrapperType_VST3 && out != defaultOutputBus (Spatial::maxChannels)) return false;
     const auto in = layouts.getMainInputChannelSet();
     return in.isDisabled() || in == juce::AudioChannelSet::stereo() || in == juce::AudioChannelSet::mono();
 }
