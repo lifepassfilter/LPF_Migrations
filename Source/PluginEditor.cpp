@@ -307,6 +307,23 @@ void Stack::heading (const String& text, Component* right)
 void Stack::add (Component& c, int h) { items.push_back ({ &c, h, {}, nullptr }); addAndMakeVisible (c); }
 void Stack::gap (int h) { items.push_back ({ nullptr, h, {}, nullptr }); }
 
+void Stack::clear()
+{
+    for (auto& it : items)
+    {
+        if (it.c != nullptr) removeChildComponent (it.c);
+        if (it.right != nullptr) removeChildComponent (it.right);
+    }
+    items.clear();
+}
+
+int Stack::totalHeight() const
+{
+    int h = 0;
+    for (auto& it : items) h += it.h;
+    return h + 8;
+}
+
 void Stack::resized()
 {
     int y = 0;
@@ -354,6 +371,41 @@ private:
 };
 
 //==============================================================================
+// Sources: colours, and which parameter the scene edits for the current selection
+Colour sourceColour (int i, const Theme& t)
+{
+    static const uint32 bright[8] = { 0xff5cc8ff, 0xffffa24c, 0xff8fe388, 0xffe38fd8, 0xfff2e05c, 0xff8c9bff, 0xffff7a7a, 0xff5ce6d2 };
+    static const uint32 deep[8]   = { 0xff2f86b8, 0xffc0701f, 0xff4f9a49, 0xffa1569a, 0xffaa9a2c, 0xff5562c0, 0xffc04848, 0xff2f9e8e };
+    i = jlimit (0, 15, i);
+    Colour c (i < 8 ? bright[i] : deep[i - 8]);
+    return t.light ? c.darker (0.45f) : c;
+}
+
+static String srcId (int i, const char* field) { return "s" + String (i + 1) + field; }
+
+static bool sourceFollows (Ctx& c, int i)
+{
+    auto& a = c.proc.apvts;
+    return i >= 0 && a.getRawParameterValue (srcId (i, "follow"))->load() > 0.5f
+        && (int) a.getRawParameterValue ("formation")->load() != migr::FormOff;
+}
+
+// field: "az", "el" or "dist". Empty when nothing fits (the formation around you has no azimuth).
+static String targetParam (Ctx& c, const char* field)
+{
+    const String f (field);
+    const bool around = (int) c.proc.apvts.getRawParameterValue ("formCentre")->load() == 0;
+    const int s = c.selected;
+    if (s < 0 || sourceFollows (c, s))
+    {
+        if (f == "az")   return s >= 0 ? srcId (s, "off") : (around ? String() : String ("az"));
+        if (f == "dist") return (s >= 0 || around) ? String ("formRadius") : String ("dist");
+        return (s >= 0 || around) ? String ("formHeight") : String ("el");
+    }
+    return srcId (s, f.toRawUTF8());
+}
+
+//==============================================================================
 // Scene view (top)
 SceneView::SceneView (Ctx& c, bool swarmView) : ctx (c), swarm (swarmView)
 {
@@ -364,16 +416,33 @@ SceneView::SceneView (Ctx& c, bool swarmView) : ctx (c), swarm (swarmView)
 }
 
 float SceneView::p (const char* id) const { return ctx.proc.apvts.getRawParameterValue (id)->load(); }
+float SceneView::p (const String& id) const { return ctx.proc.apvts.getRawParameterValue (id)->load(); }
 
-void SceneView::set (const char* id, float v)
+void SceneView::set (const char* id, float v) { set (String (id), v); }
+void SceneView::set (const String& id, float v)
 {
+    if (id.isEmpty()) return;
     if (auto* prm = ctx.proc.apvts.getParameter (id)) prm->setValueNotifyingHost (prm->convertTo0to1 (v));
+}
+
+String SceneView::target (const char* field) const { return targetParam (ctx, field); }
+bool SceneView::follows (int i) const { return sourceFollows (ctx, i); }
+
+bool SceneView::drawnEditable() const
+{
+    const int s = ctx.selected;
+    if (s < 0) return (int) p ("formCentre") == 1 && (int) p ("pathMode") == migr::PathDrawn;
+    return ! follows (s) && (int) p (srcId (s, "path")) == migr::PathDrawn;
 }
 
 void SceneView::gesture (bool start)
 {
-    for (auto* id : { "az", "el", "dist" })
+    for (auto* f : { "az", "el", "dist" })
+    {
+        const auto id = target (f);
+        if (id.isEmpty()) continue;
         if (auto* prm = ctx.proc.apvts.getParameter (id)) { if (start) prm->beginChangeGesture(); else prm->endChangeGesture(); }
+    }
 }
 
 Rectangle<float> SceneView::plot() const
@@ -388,14 +457,14 @@ Point<float> SceneView::toScreen (float x, float y) const
 {
     auto r = plot();
     const float rad = r.getWidth() * 0.5f;
-    return { r.getCentreX() + x / range * rad, r.getCentreY() - y / range * rad };
+    return { r.getCentreX() + x / effRange * rad, r.getCentreY() - y / effRange * rad };
 }
 
 Point<float> SceneView::toWorld (Point<float> s) const
 {
     auto r = plot();
     const float rad = r.getWidth() * 0.5f;
-    return { (s.x - r.getCentreX()) / rad * range, (r.getCentreY() - s.y) / rad * range };
+    return { (s.x - r.getCentreX()) / rad * effRange, (r.getCentreY() - s.y) / rad * effRange };
 }
 
 int SceneView::pointAt (Point<float> s) const
@@ -406,40 +475,84 @@ int SceneView::pointAt (Point<float> s) const
     return -1;
 }
 
+int SceneView::sourceAt (Point<float> s) const
+{
+    auto& e = ctx.proc.engine;
+    int best = -1;
+    float bd = 16.0f;
+    for (int i = 0; i < migr::kMaxSources; ++i)
+    {
+        if (! e.viewSrcOn[(size_t) i].load()) continue;
+        const float d = toScreen (e.viewSrc[(size_t) i][0].load(), e.viewSrc[(size_t) i][1].load()).getDistanceFrom (s);
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
 void SceneView::setFromScreen (Point<float> s)
 {
     auto w = toWorld (s);
+    const int sel = ctx.selected;
+    const bool around = (int) p ("formCentre") == 0;
+    if (sel < 0 && ! around)
+    {
+        float az, el, d;
+        Spatial::toDirection (w.x, w.y, 0.0f, az, el, d);
+        set ("az", az);
+        set ("dist", jlimit (0.3f, 100.0f, d / jmax (0.2f, std::cos (p ("el") * 0.0174533f))));
+        return;
+    }
+    if (sel < 0 || follows (sel))
+    {
+        // the formation: the drag sets its radius around the centre
+        auto& e = ctx.proc.engine;
+        const float dx = w.x - e.viewX.load(), dy = w.y - e.viewY.load();
+        set ("formRadius", jlimit (0.3f, 60.0f, std::sqrt (dx * dx + dy * dy)));
+        return;
+    }
     float az, el, d;
-    const float elNow = p ("el");
     Spatial::toDirection (w.x, w.y, 0.0f, az, el, d);
-    // keep the height angle; the drag sets direction and distance on the ground
-    set ("az", az);
-    set ("dist", jlimit (0.3f, 100.0f, d / jmax (0.2f, std::cos (elNow * 0.0174533f))));
+    set (srcId (sel, "az"), az);
+    set (srcId (sel, "dist"), jlimit (0.3f, 100.0f, d / jmax (0.2f, std::cos (p (srcId (sel, "el")) * 0.0174533f))));
 }
 
 void SceneView::mouseDown (const MouseEvent& e)
 {
-    const bool drawn = (int) p ("pathMode") == migr::PathDrawn;
     heightDrag = e.mods.isAltDown() || e.mods.isRightButtonDown();
-    if (drawn && ! heightDrag)
+    dragSource = -1;
+    if (! heightDrag && drawnEditable())
     {
         dragPoint = pointAt (e.position);
-        if (dragPoint < 0 && e.mods.isLeftButtonDown())
+        if (dragPoint >= 0) return;
+    }
+    const int hit = sourceAt (e.position);
+    if (hit >= 0 && ! heightDrag)
+    {
+        if (ctx.selected != hit && ctx.select) ctx.select (hit);
+        dragSource = hit;
+        auto& en = ctx.proc.engine;
+        auto w = toWorld (e.position);
+        dragStartAngle = std::atan2 (w.x - en.viewX.load(), w.y - en.viewY.load()) * 57.2958f;
+        dragStartOffset = p (srcId (hit, "off"));
+        dragging = true;
+        gesture (true);
+        return;
+    }
+    if (! heightDrag && drawnEditable() && e.mods.isLeftButtonDown())
+    {
+        auto pts = ctx.proc.getPath();
+        if ((int) pts.size() < migr::kMaxPathPoints)
         {
-            auto pts = ctx.proc.getPath();
-            if ((int) pts.size() < migr::kMaxPathPoints)
-            {
-                auto w = toWorld (e.position);
-                pts.push_back ({ w.x, w.y, 0.0f });
-                ctx.proc.setPath (pts);
-                dragPoint = (int) pts.size() - 1;
-            }
+            auto w = toWorld (e.position);
+            pts.push_back ({ w.x, w.y, 0.0f });
+            ctx.proc.setPath (pts);
+            dragPoint = (int) pts.size() - 1;
         }
         repaint();
         return;
     }
     dragging = true;
-    dragStartEl = p ("el");
+    dragStartEl = target ("el").isNotEmpty() ? p (target ("el")) : 0.0f;
     gesture (true);
     if (! heightDrag) setFromScreen (e.position);
 }
@@ -459,7 +572,19 @@ void SceneView::mouseDrag (const MouseEvent& e)
         return;
     }
     if (! dragging) return;
-    if (heightDrag) set ("el", jlimit (-90.0f, 90.0f, dragStartEl - (float) e.getDistanceFromDragStartY() * 0.5f));
+    if (dragSource >= 0 && follows (dragSource))
+    {
+        // a source in the formation: turn its own offset, and the radius follows the mouse
+        auto& en = ctx.proc.engine;
+        auto w = toWorld (e.position);
+        const float ang = std::atan2 (w.x - en.viewX.load(), w.y - en.viewY.load()) * 57.2958f;
+        float off = dragStartOffset + (ang - dragStartAngle);
+        off -= 360.0f * std::round (off / 360.0f);
+        set (srcId (dragSource, "off"), off);
+        setFromScreen (e.position);
+        return;
+    }
+    if (heightDrag) set (target ("el"), jlimit (-90.0f, 90.0f, dragStartEl - (float) e.getDistanceFromDragStartY() * 0.5f));
     else setFromScreen (e.position);
 }
 
@@ -468,11 +593,12 @@ void SceneView::mouseUp (const MouseEvent&)
     if (dragging) gesture (false);
     dragging = false;
     dragPoint = -1;
+    dragSource = -1;
 }
 
 void SceneView::mouseDoubleClick (const MouseEvent& e)
 {
-    if ((int) p ("pathMode") != migr::PathDrawn) return;
+    if (! drawnEditable()) return;
     const int i = pointAt (e.position);
     if (i < 0) return;
     auto pts = ctx.proc.getPath();
@@ -483,17 +609,18 @@ void SceneView::mouseDoubleClick (const MouseEvent& e)
 
 void SceneView::mouseWheelMove (const MouseEvent&, const MouseWheelDetails& w)
 {
-    if (auto* prm = ctx.proc.apvts.getParameter ("dist"))
+    const auto id = target ("dist");
+    if (auto* prm = ctx.proc.apvts.getParameter (id))
     {
         prm->beginChangeGesture();
-        set ("dist", jlimit (0.3f, 100.0f, p ("dist") * (w.deltaY > 0 ? 0.92f : 1.087f)));
+        set (id, jlimit (0.3f, 100.0f, p (id) * (w.deltaY > 0 ? 0.92f : 1.087f)));
         prm->endChangeGesture();
     }
 }
 
 void SceneView::mouseEnter (const MouseEvent&)
 {
-    if ((int) p ("pathMode") == migr::PathDrawn)
+    if (drawnEditable())
         ctx.hint ("Drawn path: click to add a point (up to 16), drag to move it, Alt-drag for its height, double-click to delete it.");
     else
         ctx.hint (describe ("scene") + " Arrow keys also work.");
@@ -502,7 +629,7 @@ void SceneView::mouseEnter (const MouseEvent&)
 void SceneView::focusGained (FocusChangeType)
 {
     updateDescription();
-    ctx.hint (describe ("scene") + " Arrow keys: direction and distance. Page Up/Down: height.");
+    ctx.hint (describe ("scene") + " Arrow keys: direction and distance. Page Up/Down: height. [ and ]: previous / next source.");
     repaint();
 }
 
@@ -510,38 +637,66 @@ bool SceneView::keyPressed (const KeyPress& k)
 {
     const bool fine = k.getModifiers().isShiftDown();
     const auto kc = k.getKeyCode();
-    auto nudge = [this] (const char* id, float v, float lo, float hi)
+    auto nudge = [this] (const String& id, float v)
     {
         if (auto* prm = ctx.proc.apvts.getParameter (id))
         {
+            const auto& r = prm->getNormalisableRange();
             prm->beginChangeGesture();
-            set (id, jlimit (lo, hi, v));
+            set (id, jlimit (r.start, r.end, v));
             prm->endChangeGesture();
         }
         updateDescription();
     };
-    if (kc == KeyPress::leftKey)  { float a = p ("az") - (fine ? 1.0f : 5.0f); if (a < -180.0f) a += 360.0f; nudge ("az", a, -180, 180); return true; }
-    if (kc == KeyPress::rightKey) { float a = p ("az") + (fine ? 1.0f : 5.0f); if (a > 180.0f) a -= 360.0f;  nudge ("az", a, -180, 180); return true; }
-    if (kc == KeyPress::upKey)    { nudge ("dist", p ("dist") * (fine ? 1.02f : 1.12f), 0.3f, 100.0f); return true; }
-    if (kc == KeyPress::downKey)  { nudge ("dist", p ("dist") / (fine ? 1.02f : 1.12f), 0.3f, 100.0f); return true; }
-    if (kc == KeyPress::pageUpKey)   { nudge ("el", p ("el") + (fine ? 1.0f : 5.0f), -90, 90); return true; }
-    if (kc == KeyPress::pageDownKey) { nudge ("el", p ("el") - (fine ? 1.0f : 5.0f), -90, 90); return true; }
+    if (kc == KeyPress::leftKey || kc == KeyPress::rightKey)
+    {
+        const auto id = target ("az");
+        if (id.isEmpty()) return false;
+        float a = p (id) + (kc == KeyPress::rightKey ? 1.0f : -1.0f) * (fine ? 1.0f : 5.0f);
+        a -= 360.0f * std::round (a / 360.0f);
+        nudge (id, a);
+        return true;
+    }
+    if (kc == KeyPress::upKey || kc == KeyPress::downKey)
+    {
+        const auto id = target ("dist");
+        const float f = fine ? 1.02f : 1.12f;
+        nudge (id, kc == KeyPress::upKey ? p (id) * f : p (id) / f);
+        return true;
+    }
+    if (kc == KeyPress::pageUpKey || kc == KeyPress::pageDownKey)
+    {
+        const auto id = target ("el");
+        nudge (id, p (id) + (kc == KeyPress::pageUpKey ? 1.0f : -1.0f) * (fine ? 1.0f : 5.0f));
+        return true;
+    }
     return false;
 }
 
 void SceneView::updateDescription()
 {
-    const float az = p ("az"), el = p ("el"), d = p ("dist");
-    String side = std::abs (az) < 2.0f ? "in front" : std::abs (az) > 178.0f ? "behind"
-                : String (std::abs (roundToInt (az))) + (az > 0 ? " degrees right" : " degrees left");
-    String h = std::abs (el) < 2.0f ? "at ear level" : String (std::abs (roundToInt (el))) + (el > 0 ? " degrees up" : " degrees down");
-    setDescription ("Sound " + side + ", " + String (d, 1) + " metres away, " + h + ". " + describe ("scene"));
+    auto& e = ctx.proc.engine;
+    const int s = ctx.selected;
+    String d;
+    int playing = 0;
+    for (int i = 0; i < migr::kMaxSources; ++i) if (e.viewSrcOn[(size_t) i].load()) ++playing;
+    if (s >= 0)
+    {
+        float az, el, dist;
+        Spatial::toDirection (e.viewSrc[(size_t) s][0].load(), e.viewSrc[(size_t) s][1].load(), e.viewSrc[(size_t) s][2].load(), az, el, dist);
+        const String side = std::abs (az) < 2.0f ? "in front" : std::abs (az) > 178.0f ? "behind"
+                          : String (std::abs (roundToInt (az))) + (az > 0 ? " degrees right" : " degrees left");
+        const String h = std::abs (el) < 2.0f ? "at ear level" : String (std::abs (roundToInt (el))) + (el > 0 ? " degrees up" : " degrees down");
+        d << "Source " << (s + 1) << (e.viewSrcOn[(size_t) s].load() ? "" : " (silent)") << ": " << side << ", " << String (dist, 1) << " metres away, " << h << ". ";
+    }
+    else d << playing << " sources playing, in the formation. ";
+    setDescription (d + describe ("scene"));
 }
 
 void SceneView::timerCallback()
 {
-    static int n = 0;
-    if (ctx.settings.reducedMotion && (++n % 3) != 0) return;
+    if (ctx.settings.reducedMotion && (++frame % 3) != 0) return;
+    if ((++frame % 15) == 0 && hasKeyboardFocus (false)) updateDescription();
     repaint();
 }
 
@@ -552,6 +707,12 @@ void SceneView::paint (Graphics& g)
     auto r = plot();
     const auto c = r.getCentre();
     const float rad = r.getWidth() * 0.5f;
+    const int sel = ctx.selected;
+    {
+        const bool stadium = swarm && p ("swarmOn") > 0.5f && (int) p ("swarmLayout") == migr::LayoutStadium;
+        effRange = stadium ? jmax (range, p ("stadiumSize") * 0.62f) : range;
+    }
+    const float range = effRange;
 
     // rings and axes
     g.setFont (ctx.settings.mono (11.0f));
@@ -569,9 +730,7 @@ void SceneView::paint (Graphics& g)
     g.setFont (ctx.settings.display (11.0f));
     g.drawText ("FRONT", Rectangle<float> (c.x - 40, r.getY() - 14, 80, 12), Justification::centred);
 
-    // speakers of the current layout, on the outer ring (height rings drawn inside)
     if (auto* L = ctx.proc.activeLayout())
-    {
         if (L->kind == Spatial::Kind::speakers || L->kind == Spatial::Kind::stereo)
             for (auto& s : L->speakers)
             {
@@ -579,32 +738,57 @@ void SceneView::paint (Graphics& g)
                 const Point<float> q (c.x + rr * std::sin (s.az * 0.0174533f), c.y - rr * std::cos (s.az * 0.0174533f));
                 auto box = Rectangle<float> (8.0f, 8.0f).withCentre (q);
                 g.setColour (t.dim);
-                if (s.el < -5.0f) g.fillRoundedRectangle (box, 1.5f);       // below: filled
-                else g.drawRoundedRectangle (box, 1.5f, 1.2f);               // ear level or above: outline
+                if (s.el < -5.0f) g.fillRoundedRectangle (box, 1.5f);
+                else g.drawRoundedRectangle (box, 1.5f, 1.2f);
             }
-    }
 
-    // path preview
     migr::Params prm;
     ctx.proc.readParams (prm);
     auto pts = ctx.proc.getPath();
-    if (prm.pathMode != migr::PathFree)
+    const float dash[] = { 6.0f, 5.0f };
+    auto drawPath = [&] (const migr::PathShape& S, int mode, Colour col)
     {
         Path path;
         for (int i = 0; i <= 160; ++i)
         {
             float q[3];
-            migr::Engine::pathPosition (prm, pts.data(), (int) pts.size(), prm.pathMode, i / 160.0, q);
+            migr::Engine::pathPosition (S, pts.data(), (int) pts.size(), mode, i / 160.0, q);
             auto s = toScreen (q[0], q[1]);
             if (i == 0) path.startNewSubPath (s); else path.lineTo (s);
         }
         Path dashed;
-        const float dash[] = { 6.0f, 5.0f };
         PathStrokeType (2.0f).createDashedStroke (dashed, path, dash, 2);
-        g.setColour (t.space.withAlpha (0.85f));
+        g.setColour (col);
         g.fillPath (dashed);
+    };
+
+    // formation centre and its path
+    const Point<float> centre = toScreen (e.viewX.load(), e.viewY.load());
+    if (! prm.formAroundYou && prm.pathMode != migr::PathFree)
+        drawPath ({ prm.az, prm.el, prm.dist, prm.pathSize, prm.seed, prm.loopDrawn }, prm.pathMode, t.space.withAlpha (0.8f));
+    if (prm.formation == migr::FormCircle && prm.formSpread >= 0.999f)
+    {
+        const float fr = prm.formRadius / range * rad;
+        Path ring; ring.addEllipse (Rectangle<float> (fr * 2, fr * 2).withCentre (centre));
+        Path dr; const float d2[] = { 4.0f, 6.0f };
+        PathStrokeType (1.2f).createDashedStroke (dr, ring, d2, 2);
+        g.setColour (t.space.withAlpha (sel < 0 ? 0.8f : 0.4f));
+        g.fillPath (dr);
     }
-    if (prm.pathMode == migr::PathDrawn)
+    if (! prm.formAroundYou)
+    {
+        g.setColour (t.space);
+        g.drawLine (centre.x - 7, centre.y, centre.x + 7, centre.y, 1.5f);
+        g.drawLine (centre.x, centre.y - 7, centre.x, centre.y + 7, 1.5f);
+    }
+    // the selected source's own path
+    if (sel >= 0 && ! follows (sel))
+    {
+        const auto& sp = prm.src[(size_t) sel];
+        if (sp.pathMode != migr::PathFree)
+            drawPath ({ sp.az, sp.el, sp.dist, prm.pathSize, prm.seed + sel * 17, prm.loopDrawn }, sp.pathMode, sourceColour (sel, t).withAlpha (0.85f));
+    }
+    if (drawnEditable())
     {
         g.setFont (ctx.settings.mono (10.0f));
         for (int i = 0; i < (int) pts.size(); ++i)
@@ -623,61 +807,69 @@ void SceneView::paint (Graphics& g)
             g.drawText ("Click to add points: the sound will follow them.", r.withTrimmedTop (r.getHeight() * 0.62f).withHeight (20), Justification::centred);
         }
     }
-    else
-    {
-        // where the knobs put the sound (the anchor of the path)
-        float x, y, z;
-        Spatial::toXYZ (prm.az, prm.el, prm.dist, x, y, z);
-        auto s = toScreen (x, y);
-        g.setColour (t.motion.withAlpha (0.7f));
-        g.drawEllipse (Rectangle<float> (18, 18).withCentre (s), 1.5f);
-    }
 
     // swarm
     if (prm.swarmOn)
     {
-        g.setColour (t.space);
+        g.setColour (t.space.withAlpha (prm.swarmLayout == migr::LayoutStadium ? 0.7f : 1.0f));
+        const float dot = prm.swarmLayout == migr::LayoutStadium ? 3.5f : 4.5f;
         for (int k = 0; k < migr::kMaxAgents; ++k)
         {
             if (! e.viewAgentOn[(size_t) k].load()) continue;
             auto s = toScreen (e.viewAgent[(size_t) k][0].load(), e.viewAgent[(size_t) k][1].load());
             if (! r.expanded (6).contains (s)) continue;
-            g.fillEllipse (Rectangle<float> (4.5f, 4.5f).withCentre (s));
+            g.fillEllipse (Rectangle<float> (dot, dot).withCentre (s));
         }
-        auto ac = toScreen (e.viewAX.load(), e.viewAY.load());
-        g.setColour (t.space.withAlpha (0.6f));
-        const float sp = prm.spread / range * rad;
-        Path ring; ring.addEllipse (Rectangle<float> (sp * 2, sp * 2).withCentre (ac));
-        Path dr; const float dash[] = { 4.0f, 6.0f };
-        PathStrokeType (1.0f).createDashedStroke (dr, ring, dash, 2);
-        g.fillPath (dr);
+        if (prm.swarmLayout == migr::LayoutFlock)
+        {
+            auto ac = toScreen (e.viewAX.load(), e.viewAY.load());
+            g.setColour (t.space.withAlpha (0.6f));
+            const float sp = prm.spread / range * rad;
+            Path ring; ring.addEllipse (Rectangle<float> (sp * 2, sp * 2).withCentre (ac));
+            Path dr; const float d2[] = { 4.0f, 6.0f };
+            PathStrokeType (1.0f).createDashedStroke (dr, ring, d2, 2);
+            g.fillPath (dr);
+        }
     }
 
-    // the lead
+    // sources
+    const bool hear = prm.leadOn || ! prm.swarmOn;
+    for (int i = migr::kMaxSources - 1; i >= 0; --i)
     {
-        const float x = e.viewX.load(), y = e.viewY.load(), z = e.viewZ.load();
+        if (! e.viewSrcOn[(size_t) i].load()) continue;
+        const float x = e.viewSrc[(size_t) i][0].load(), y = e.viewSrc[(size_t) i][1].load(), z = e.viewSrc[(size_t) i][2].load();
         auto s = toScreen (x, y);
-        const bool outside = ! r.contains (s);
-        if (outside)
+        if (! r.contains (s))
         {
             auto d = s - c;
             s = c + d * (rad / jmax (1.0f, d.getDistanceFromOrigin()));
         }
-        const bool audible = prm.leadOn || ! prm.swarmOn;
-        g.setColour (t.motion.withAlpha (audible ? 0.15f : 0.06f));
-        g.fillEllipse (Rectangle<float> (40, 40).withCentre (s));
-        g.setColour (audible ? t.motion : t.motion.withAlpha (0.5f));
-        if (z < -0.2f) g.drawEllipse (Rectangle<float> (20, 20).withCentre (s), 3.0f);   // below: hollow
-        else g.fillEllipse (Rectangle<float> (20, 20).withCentre (s));
-        float az, el, d;
-        Spatial::toDirection (x, y, z, az, el, d);
-        const float v = e.viewSpeed.load(), pitch = e.viewPitch.load();
-        String label = String (d, 1) + " m";
-        if (std::abs (el) >= 1.0f) label << "  " << (el > 0 ? "+" : "") << roundToInt (el) << String (juce::CharPointer_UTF8 ("\xc2\xb0"));
-        if (v > 0.05f) label << "  " << String (v, 1) << " m/s";
-        if (std::abs (pitch - 1.0f) > 0.002f) label << "  pitch " << (pitch > 1 ? "+" : "") << String ((pitch - 1.0f) * 100.0f, 1) << " %";
-        g.setFont (ctx.settings.mono (12.0f));
-        g.drawText (label, Rectangle<float> (s.x + 16, s.y + 10, 260, 16), Justification::left);
+        const auto col = sourceColour (i, t).withMultipliedAlpha (hear ? 1.0f : 0.45f);
+        const bool isSel = i == sel;
+        g.setColour (col.withAlpha (isSel ? 0.25f : 0.12f));
+        g.fillEllipse (Rectangle<float> (isSel ? 44.0f : 34.0f, isSel ? 44.0f : 34.0f).withCentre (s));
+        const auto orb = Rectangle<float> (22, 22).withCentre (s);
+        g.setColour (col);
+        if (z < -0.2f) g.drawEllipse (orb.reduced (1.5f), 3.0f);       // below: hollow
+        else g.fillEllipse (orb);
+        g.setColour (z < -0.2f ? col : (t.light ? Colours::white : t.bg));
+        g.setFont (ctx.settings.mono (12.0f).boldened());
+        g.drawText (String (i + 1), orb, Justification::centred);
+        if (isSel)
+        {
+            g.setColour (t.text);
+            g.drawEllipse (orb.expanded (5.0f), 1.5f);
+            float az, el, d;
+            Spatial::toDirection (x, y, z, az, el, d);
+            const float v = e.viewSrcSpeed[(size_t) i].load(), pitch = e.viewSrcPitch[(size_t) i].load();
+            String label = String (i + 1) + "  " + String (d, 1) + " m";
+            if (std::abs (el) >= 1.0f) label << "  " << (el > 0 ? "+" : "") << roundToInt (el) << String (juce::CharPointer_UTF8 ("\xc2\xb0"));
+            if (v > 0.05f) label << "  " << String (v, 1) << " m/s";
+            if (std::abs (pitch - 1.0f) > 0.002f) label << "  pitch " << (pitch > 1 ? "+" : "") << String ((pitch - 1.0f) * 100.0f, 1) << " %";
+            g.setColour (col);
+            g.setFont (ctx.settings.mono (12.0f));
+            g.drawText (label, Rectangle<float> (s.x + 18, s.y + 10, 280, 16), Justification::left);
+        }
     }
 
     // listener
@@ -688,12 +880,21 @@ void SceneView::paint (Graphics& g)
     Path nose; nose.startNewSubPath (c.x - 6, c.y - 12); nose.lineTo (c.x, c.y - 20); nose.lineTo (c.x + 6, c.y - 12);
     g.strokePath (nose, PathStrokeType (1.5f));
 
+    if (e.viewActiveSources.load() == 0)
+    {
+        g.setColour (t.dim);
+        g.setFont (ctx.settings.body (14.0f));
+        g.drawText ("No source is playing yet: play audio into the track (inputs 1-16).", r.withTrimmedTop (r.getHeight() * 0.7f).withHeight (20), Justification::centred);
+    }
+
     // legend
     g.setColour (t.dim);
     g.setFont (ctx.settings.body (12.5f));
-    const String legend = prm.pathMode == migr::PathDrawn
-        ? "Click: add point  |  Drag: move  |  Alt-drag: height  |  Double-click: delete"
-        : "Drag: direction and distance  |  Alt or right-drag: height  |  Wheel: distance  |  Arrows, Page Up/Down";
+    String legend;
+    if (drawnEditable()) legend = "Click: add point  |  Drag: move  |  Alt-drag: height  |  Double-click: delete";
+    else if (sel < 0) legend = "Click a source to select it  |  Drag: formation radius" + String (prm.formAroundYou ? "" : " / centre") + "  |  Alt-drag: height  |  Wheel: distance";
+    else if (follows (sel)) legend = "Drag source " + String (sel + 1) + ": its place in the formation  |  Alt-drag: height  |  [ ]: other sources";
+    else legend = "Drag: source " + String (sel + 1) + " direction and distance  |  Alt-drag: height  |  Wheel: distance  |  [ ]: other sources";
     g.drawText (legend, getLocalBounds().removeFromBottom (24).reduced (14, 0), Justification::centredLeft);
     focusRing (g, *this, t);
 }
@@ -706,6 +907,8 @@ ElevationView::ElevationView (Ctx& c) : ctx (c)
     setDescription (describe ("elevation"));
     startTimerHz (15);
 }
+
+String ElevationView::paramId() const { return targetParam (ctx, "el"); }
 
 void ElevationView::paint (Graphics& g)
 {
@@ -720,16 +923,20 @@ void ElevationView::paint (Graphics& g)
     g.strokePath (arc, PathStrokeType (1.0f));
     g.setColour (t.text);
     g.drawEllipse (Rectangle<float> (14, 14).withCentre ({ cx, base }), 1.5f);
-    const float el = ctx.proc.apvts.getRawParameterValue ("el")->load();
+    const auto id = paramId();
+    const float el = ctx.proc.apvts.getRawParameterValue (id)->load();
     const float a = el * 0.0174533f;
     const Point<float> s (cx + rad * 2.2f * std::cos (a), base - rad * std::sin (a));
-    g.setColour (t.motion);
+    const auto col = ctx.selected >= 0 ? sourceColour (ctx.selected, t) : t.motion;
+    g.setColour (col);
     g.fillEllipse (Rectangle<float> (12, 12).withCentre (s));
     g.setColour (t.dim);
     g.setFont (ctx.settings.display (11.0f));
-    g.drawText ("SIDE VIEW  -90 to +90", r.removeFromTop (14), Justification::left);
+    const String what = ctx.selected < 0 ? (id == "el" ? "PATH HEIGHT" : "FORMATION HEIGHT")
+                      : (id == "formHeight" ? "FORMATION HEIGHT (SOURCE " + String (ctx.selected + 1) + " FOLLOWS IT)" : "SOURCE " + String (ctx.selected + 1) + " HEIGHT");
+    g.drawText ("SIDE VIEW  -  " + what, r.removeFromTop (14), Justification::left);
     g.setFont (ctx.settings.mono (12.0f));
-    g.setColour (t.motion);
+    g.setColour (col);
     g.drawText ((el > 0 ? "+" : "") + String (roundToInt (el)) + String (juce::CharPointer_UTF8 ("\xc2\xb0")),
                 Rectangle<float> (s.x + 10, s.y - 18, 60, 14), Justification::left);
     focusRing (g, *this, t);
@@ -740,12 +947,12 @@ void ElevationView::setFrom (Point<float> pos)
     auto r = getLocalBounds().toFloat().reduced (14.0f, 10.0f);
     const float base = r.getCentreY() + r.getHeight() * 0.1f, rad = r.getHeight() * 0.55f;
     const float el = std::asin (jlimit (-1.0f, 1.0f, (base - pos.y) / rad)) * 57.2958f;
-    if (auto* prm = ctx.proc.apvts.getParameter ("el")) prm->setValueNotifyingHost (prm->convertTo0to1 (el));
+    if (auto* prm = ctx.proc.apvts.getParameter (paramId())) prm->setValueNotifyingHost (prm->convertTo0to1 (el));
 }
 
-void ElevationView::mouseDown (const MouseEvent& e) { if (auto* p = ctx.proc.apvts.getParameter ("el")) p->beginChangeGesture(); setFrom (e.position); }
+void ElevationView::mouseDown (const MouseEvent& e) { if (auto* p = ctx.proc.apvts.getParameter (paramId())) p->beginChangeGesture(); setFrom (e.position); }
 void ElevationView::mouseDrag (const MouseEvent& e) { setFrom (e.position); }
-void ElevationView::mouseUp (const MouseEvent&)     { if (auto* p = ctx.proc.apvts.getParameter ("el")) p->endChangeGesture(); }
+void ElevationView::mouseUp (const MouseEvent&)     { if (auto* p = ctx.proc.apvts.getParameter (paramId())) p->endChangeGesture(); }
 void ElevationView::mouseEnter (const MouseEvent&)  { ctx.hint (describe ("elevation")); }
 
 bool ElevationView::keyPressed (const KeyPress& k)
@@ -755,14 +962,123 @@ bool ElevationView::keyPressed (const KeyPress& k)
     else if (k.getKeyCode() == KeyPress::downKey) d = -5.0f;
     else return false;
     if (k.getModifiers().isShiftDown()) d *= 0.2f;
-    if (auto* p = ctx.proc.apvts.getParameter ("el"))
+    if (auto* p = ctx.proc.apvts.getParameter (paramId()))
     {
         p->beginChangeGesture();
-        p->setValueNotifyingHost (p->convertTo0to1 (jlimit (-90.0f, 90.0f, p->convertFrom0to1 (p->getValue()) + d)));
+        p->setValueNotifyingHost (p->convertTo0to1 (p->convertFrom0to1 (p->getValue()) + d));
         p->endChangeGesture();
     }
     return true;
 }
+
+//==============================================================================
+// The source strip
+class SourceButton : public Hinted<TextButton>
+{
+public:
+    SourceButton (Ctx& c, int index) : ctx (c), i (index)
+    {
+        setWantsKeyboardFocus (true);
+        setTitle (i < 0 ? "All sources (formation)" : "Source " + String (i + 1));
+    }
+    void paintButton (Graphics& g, bool over, bool) override
+    {
+        const auto& t = ctx.lnf.theme();
+        auto r = getLocalBounds().toFloat().reduced (1.0f);
+        const bool sel = ctx.selected == i;
+        if (i < 0)
+        {
+            g.setColour (sel ? t.space : t.panel2);
+            g.fillRoundedRectangle (r, 5.0f);
+            g.setColour (sel ? (t.light ? Colours::white : t.bg) : t.text);
+            g.setFont (ctx.settings.body (13.0f, true));
+            g.drawText ("ALL", r, Justification::centred);
+            if (hasKeyboardFocus (false)) { g.setColour (t.focus); g.drawRoundedRectangle (r, 5.0f, 2.0f); }
+            return;
+        }
+        auto& a = ctx.proc.apvts;
+        const int in = (int) a.getRawParameterValue (srcId (i, "in"))->load();
+        const bool muted = a.getRawParameterValue (srcId (i, "mute"))->load() > 0.5f;
+        const bool solo = a.getRawParameterValue (srcId (i, "solo"))->load() > 0.5f;
+        const bool playing = ctx.proc.engine.viewSrcOn[(size_t) i].load();
+        g.setColour (over ? t.panel2.brighter (0.06f) : t.panel2);
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (sel ? t.text : t.line);
+        g.drawRoundedRectangle (r, 5.0f, sel ? 2.0f : 1.0f);
+        const float alpha = (in == 0 || ! playing) ? 0.4f : 1.0f;
+        auto top = r.removeFromTop (r.getHeight() * 0.55f);
+        g.setColour (sourceColour (i, t).withMultipliedAlpha (alpha));
+        g.fillEllipse (Rectangle<float> (9, 9).withCentre ({ top.getCentreX() - 9.0f, top.getCentreY() + 2.0f }));
+        g.setColour (t.text.withMultipliedAlpha (alpha));
+        g.setFont (ctx.settings.mono (12.5f).boldened());
+        g.drawText (String (i + 1), top.withTrimmedLeft (top.getWidth() * 0.5f - 2.0f).translated (0, 2), Justification::centredLeft);
+        String sub = in == 0 ? "off" : migr::sourceInputNames()[in].replace ("In ", "").replace ("All inputs (mix)", "mix");
+        if (muted) sub = "M";
+        if (solo) sub = "S " + sub;
+        g.setColour (muted ? t.warn : t.dim);
+        g.setFont (ctx.settings.body (10.5f));
+        g.drawText (sub, r, Justification::centredTop);
+        if (hasKeyboardFocus (false)) { g.setColour (t.focus); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 5.0f, 2.0f); }
+    }
+private:
+    Ctx& ctx;
+    int i;
+};
+
+SourceStrip::SourceStrip (Ctx& c) : ctx (c)
+{
+    setTitle ("Sources");
+    for (int i = -1; i < migr::kMaxSources; ++i)
+    {
+        auto* b = new SourceButton (ctx, i);
+        buttons.add (b);
+        b->onClick = [this, i] { if (ctx.select) ctx.select (i); };
+        b->onHint = [this, i]
+        {
+            if (i < 0) ctx.hint ("All sources: the formation they move in, its centre and path, and the shared sound settings.");
+            else ctx.hint ("Source " + String (i + 1) + ": its input, level, place in the formation or its own path. Dimmed = no signal yet or input off.");
+        };
+        addAndMakeVisible (b);
+    }
+    inputs.setTitle ("Input mapping");
+    inputs.onClick = [this]
+    {
+        PopupMenu m;
+        m.addItem ("One source per input (1 to 16)", [this] { ctx.proc.applyInputMap (0); });
+        m.addItem ("One source per stereo pair (1-2, 3-4...)", [this] { ctx.proc.applyInputMap (1); });
+        m.addItem ("All inputs in source 1", [this] { ctx.proc.applyInputMap (2); });
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (inputs));
+    };
+    addAndMakeVisible (inputs);
+    count.setJustificationType (Justification::centredRight);
+    addAndMakeVisible (count);
+    startTimerHz (6);
+}
+
+void SourceStrip::timerCallback()
+{
+    auto& e = ctx.proc.engine;
+    count.setFont (ctx.settings.body (12.5f));
+    count.setColour (Label::textColourId, ctx.lnf.theme().dim);
+    count.setText (String (e.viewActiveSources.load()) + " playing  |  " + String (e.viewHostInputs.load()) + " inputs", dontSendNotification);
+    for (int k = 1; k < buttons.size(); ++k)
+        buttons[k]->setDescription (e.viewSrcOn[(size_t) k - 1].load() ? "playing" : "silent or off");
+    repaint();
+}
+
+void SourceStrip::resized()
+{
+    auto r = getLocalBounds().reduced (12, 7);
+    count.setBounds (r.removeFromRight (150));
+    inputs.setBounds (r.removeFromRight (90).reduced (2, 6));
+    r.removeFromRight (8);
+    buttons[0]->setBounds (r.removeFromLeft (48).reduced (2, 0));
+    r.removeFromLeft (4);
+    const int w = r.getWidth() / migr::kMaxSources;
+    for (int k = 1; k < buttons.size(); ++k) buttons[k]->setBounds (r.removeFromLeft (w).reduced (2, 0));
+}
+
+void SourceStrip::paint (Graphics&) {}
 
 //==============================================================================
 Meters::Meters (Ctx& c) : ctx (c)
@@ -1021,12 +1337,14 @@ void HelpPanel::paint (Graphics& g)
     g.setFont (ctx.settings.body (15.0f));
     const String text =
         "1. Choose your output in Output & Safety (stereo, headphones, rings, domes, 5.1 to 9.1.6, Ambisonics up to 64 channels). "
-        "In Reaper, set the track to the number of channels shown (Route > Track channels).\n\n"
-        "2. In Scene, drag the orange sound around you, or pick a path (Orbit, Pass-by, Figure 8, Random walk, or Drawn) and set its Speed: "
+        "In Reaper, set the track to the channels you need (Route > Track channels): up to 16 inputs, up to 64 outputs.\n\n"
+        "2. In Scene, each input becomes a numbered source (Inputs... to use stereo pairs or one mix). They move together in a "
+        "formation (circle, line, grid, random swarm) around you or along a path; select a source to send it on its own path. "
         "Doppler, distance and air follow.\n\n"
-        "3. In Swarm, pick a behaviour (Murmuration, Crowd, Insects, Rain, Choir) and turn it into a flock of up to 256 copies of your sound.\n\n"
-        "Shortcuts: 1, 2, 3 = views  |  H or F1 = this help  |  D = display  |  Esc = close  |  Tab = next control  |  "
-        "arrows = adjust (Shift = fine)  |  in the scene: arrows = direction and distance, Page Up/Down = height.\n\n"
+        "3. In Swarm, pick a behaviour (Murmuration, Crowd, Stadium, Insects, Rain, Choir): up to 256 copies of your sources, "
+        "plus a mass layer for crowds of thousands.\n\n"
+        "Shortcuts: 1, 2, 3 = views  |  [ and ] = previous / next source  |  H or F1 = this help  |  D = display  |  Esc = close  |  "
+        "Tab = next control  |  arrows = adjust (Shift = fine)  |  in the scene: arrows = direction and distance, Page Up/Down = height.\n\n"
         "Safety: the output never goes above the ceiling; numbers that go wrong are caught and the sound restarts cleanly; "
         "PANIC fades everything out and clears the room and the swarm.\n\n"
         "Reaper tip: for keyboard shortcuts, enable \"Send all keyboard input to plug-in\" in the FX window's + menu.";
@@ -1035,8 +1353,9 @@ void HelpPanel::paint (Graphics& g)
 
 //==============================================================================
 Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
-    : proc (p), settings (s), lnf (l), ctx { p, s, l, [this] (const String& h) { hint (h); } }
+    : proc (p), settings (s), lnf (l), ctx { p, s, l, [this] (const String& h) { hint (h); }, -1, {} }
 {
+    ctx.select = [this] (int i) { selectSource (i); };
     setWantsKeyboardFocus (true);
     settings.addListener (this);
 
@@ -1077,41 +1396,29 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     // ---- scene tab
     scene = std::make_unique<SceneView> (ctx, false);
     elevation = std::make_unique<ElevationView> (ctx);
-    pathModes = std::make_unique<Segmented> (ctx, "pathMode", "Path");
-    viewRange.addItemList ({ "5 m", "10 m", "20 m", "50 m", "100 m" }, 1);
+    strip = std::make_unique<SourceStrip> (ctx);
+    formationSeg = std::make_unique<Segmented> (ctx, "formation", "Formation");
+    viewRange.addItemList ({ "5 m", "10 m", "20 m", "50 m", "100 m", "250 m" }, 1);
     viewRange.setSelectedId (3, dontSendNotification);
     viewRange.setTitle ("View range");
     viewRange.onChange = [this]
     {
-        static const float rr[] = { 5, 10, 20, 50, 100 };
-        const float v = rr[jlimit (0, 4, viewRange.getSelectedItemIndex())];
+        static const float rr[] = { 5, 10, 20, 50, 100, 250 };
+        const float v = rr[jlimit (0, 5, viewRange.getSelectedItemIndex())];
         scene->range = v; swarmScene->range = v;
     };
     viewRangeLabel.setText ("View", dontSendNotification);
     clearPath.onClick = [this] { proc.setPath ({}); };
-    for (auto* c : std::initializer_list<Component*> { scene.get(), elevation.get(), pathModes.get(), &viewRange, &viewRangeLabel, &clearPath })
+    for (auto* c : std::initializer_list<Component*> { scene.get(), elevation.get(), strip.get(), formationSeg.get(), &viewRange, &viewRangeLabel, &clearPath })
         addAndMakeVisible (c);
 
-    sceneRight = std::make_unique<Stack> (ctx);
-    sceneRight->heading ("POSITION");
-    sceneRight->add (row ("az"), kRowH); sceneRight->add (row ("el"), kRowH); sceneRight->add (row ("dist"), kRowH);
-    sceneRight->heading ("SHAPE");
-    sceneRight->add (row ("width"), kRowH); sceneRight->add (row ("focus"), kRowH); sceneRight->add (row ("nearField", "Near-field"), kRowH);
+    // shared rows of the scene panel (the source rows are rebuilt when the selection changes)
     dopplerT = std::make_unique<ToggleRow> (ctx, "doppler", "Doppler on");
-    sceneRight->heading ("MOTION  /  DOPPLER", dopplerT.get());
-    sceneRight->add (row ("speed"), kRowH); sceneRight->add (row ("pathSize"), kRowH); sceneRight->add (row ("smoothing"), kRowH);
-    sceneRight->add (row ("dopplerAmount", "Doppler amount"), kRowH); sceneRight->add (row ("distLaw"), kRowH); sceneRight->add (row ("occlusion"), kRowH);
-    {
-        auto* flow = new Flow(); owned.add (flow);
-        airT = std::make_unique<ToggleRow> (ctx, "airAbs", "Air");
-        reverseT = std::make_unique<ToggleRow> (ctx, "reverse", "Reverse");
-        syncT = std::make_unique<ToggleRow> (ctx, "sync", "Sync");
-        loopT = std::make_unique<ToggleRow> (ctx, "loopDrawn", "Loop drawn");
-        flow->add (*airT); flow->add (*reverseT); flow->add (*syncT); flow->add (*loopT);
-        sceneRight->add (*flow, kRowH);
-        syncDiv = std::make_unique<ChoiceRow> (ctx, "syncDiv", "Sync cycle");
-        sceneRight->add (*syncDiv, kRowH);
-    }
+    airT = std::make_unique<ToggleRow> (ctx, "airAbs", "Air absorption");
+    reverseT = std::make_unique<ToggleRow> (ctx, "reverse", "Reverse");
+    syncT = std::make_unique<ToggleRow> (ctx, "sync", "Sync");
+    loopT = std::make_unique<ToggleRow> (ctx, "loopDrawn", "Loop drawn");
+    syncDiv = std::make_unique<ChoiceRow> (ctx, "syncDiv", "Sync cycle");
     roomPreset.addItemList (MigrationsProcessor::roomPresetNames(), 1);
     roomPreset.setTextWhenNothingSelected ("Room preset...");
     roomPreset.setTitle ("Room preset");
@@ -1119,10 +1426,12 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     {
         if (roomPreset.getSelectedItemIndex() >= 0) proc.applyRoomPreset (roomPreset.getSelectedItemIndex());
     };
-    sceneRight->heading ("ROOM", &roomPreset);
-    sceneRight->add (row ("roomSize", "Size"), kRowH); sceneRight->add (row ("roomDecay"), kRowH); sceneRight->add (row ("roomDamp"), kRowH);
-    sceneRight->add (row ("reflDb"), kRowH); sceneRight->add (row ("revDb"), kRowH);
-    addAndMakeVisible (*sceneRight);
+    sceneRight = std::make_unique<Stack> (ctx);
+    sceneViewport.setViewedComponent (sceneRight.get(), false);
+    sceneViewport.setScrollBarsShown (true, false);
+    sceneViewport.setScrollBarThickness (8);
+    addAndMakeVisible (sceneViewport);
+    rebuildSceneRight();
 
     // ---- swarm tab
     swarmScene = std::make_unique<SceneView> (ctx, true);
@@ -1139,25 +1448,36 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     }
     swarmRight = std::make_unique<Stack> (ctx);
     swarmOnT = std::make_unique<ToggleRow> (ctx, "swarmOn", "Swarm on");
+    layoutC = std::make_unique<ChoiceRow> (ctx, "swarmLayout", "Layout", 0);
     swarmRight->heading ("AGENTS", swarmOnT.get());
-    swarmRight->add (row ("agents", "Count"), kRowH); swarmRight->add (row ("spread"), kRowH); swarmRight->add (row ("swarmSpeed", "Speed"), kRowH);
+    swarmRight->add (*layoutC, 30);
+    swarmRight->add (row ("agents", "Count"), kRowH); swarmRight->add (row ("swarmDb", "Swarm level"), kRowH);
+    {
+        auto* flow = new Flow(); owned.add (flow);
+        leadOnT = std::make_unique<ToggleRow> (ctx, "leadOn", "Hear the sources");
+        agentDopT = std::make_unique<ToggleRow> (ctx, "agentDoppler", "Per-agent Doppler");
+        flow->add (*leadOnT); flow->add (*agentDopT);
+        swarmRight->add (*flow, kRowH);
+    }
+    swarmRight->heading ("STADIUM");
+    swarmRight->add (row ("stadiumSize", "Size"), kRowH); swarmRight->add (row ("tiers"), kRowH);
+    listenerC = std::make_unique<ChoiceRow> (ctx, "listenerPos", "Listener");
+    swarmRight->add (*listenerC, kRowH);
+    swarmRight->heading ("CROWD");
+    for (auto id : { "mass", "swell", "swellSec", "wave", "chant" }) swarmRight->add (row (id), kRowH);
     swarmRight->heading ("FLOCKING");
+    swarmRight->add (row ("spread"), kRowH); swarmRight->add (row ("swarmSpeed", "Speed"), kRowH);
     for (auto id : { "cohesion", "separation", "alignment", "wander", "attract", "height" }) swarmRight->add (row (id), kRowH);
     swarmRight->heading ("VARIATION");
     for (auto id : { "pitchJitter", "timeSpread", "levelSpread", "density", "grainMs" }) swarmRight->add (row (id), kRowH);
     swarmRight->heading ("SOURCE");
-    sourceC = std::make_unique<ChoiceRow> (ctx, "swarmSource", "Source");
+    sourceC = std::make_unique<ChoiceRow> (ctx, "swarmSource", "Reads");
     swarmRight->add (*sourceC, kRowH);
-    swarmRight->add (row ("seed"), kRowH); swarmRight->add (row ("swarmDb", "Swarm level"), kRowH);
-    {
-        auto* flow = new Flow(); owned.add (flow);
-        agentDopT = std::make_unique<ToggleRow> (ctx, "agentDoppler", "Per-agent Doppler");
-        leadOnT = std::make_unique<ToggleRow> (ctx, "leadOn", "Keep lead source");
-        flow->add (*agentDopT); flow->add (*leadOnT);
-        swarmRight->add (*flow, kRowH);
-    }
-    swarmRight->add (row ("leadDb", "Lead level"), kRowH);
-    addAndMakeVisible (*swarmRight);
+    swarmRight->add (row ("seed"), kRowH); swarmRight->add (row ("leadDb", "Sources level"), kRowH);
+    swarmViewport.setViewedComponent (swarmRight.get(), false);
+    swarmViewport.setScrollBarsShown (true, false);
+    swarmViewport.setScrollBarThickness (8);
+    addAndMakeVisible (swarmViewport);
 
     // ---- output tab
     outLeft = std::make_unique<Stack> (ctx);
@@ -1248,6 +1568,87 @@ SliderRow& Content::row (const String& id, const String& label)
     return *static_cast<SliderRow*> (owned.add (new SliderRow (ctx, id, label)));
 }
 
+bool Content::drawnPathInUse() const
+{
+    auto& a = proc.apvts;
+    if ((int) a.getRawParameterValue ("formCentre")->load() == 1 && (int) a.getRawParameterValue ("pathMode")->load() == migr::PathDrawn) return true;
+    for (int i = 0; i < migr::kMaxSources; ++i)
+        if ((int) a.getRawParameterValue ("s" + String (i + 1) + "path")->load() == migr::PathDrawn) return true;
+    return false;
+}
+
+void Content::selectSource (int i)
+{
+    ctx.selected = jlimit (-1, migr::kMaxSources - 1, i);
+    rebuildSceneRight();
+    strip->repaint();
+    scene->repaint();
+    elevation->repaint();
+    hint (i < 0 ? String ("All sources selected: formation, centre and shared settings.")
+                : "Source " + String (i + 1) + " selected.");
+}
+
+void Content::rebuildSceneRight()
+{
+    auto& st = *sceneRight;
+    st.clear();
+    sceneOwned.clear();
+    auto R = [this] (const String& id, const String& label = {}) -> SliderRow&
+    {
+        return *static_cast<SliderRow*> (sceneOwned.add (new SliderRow (ctx, id, label)));
+    };
+    auto T = [this] (const String& id, const String& label) -> ToggleRow&
+    {
+        return *static_cast<ToggleRow*> (sceneOwned.add (new ToggleRow (ctx, id, label)));
+    };
+    auto C = [this] (const String& id, const String& label, int lw = 118) -> ChoiceRow&
+    {
+        return *static_cast<ChoiceRow*> (sceneOwned.add (new ChoiceRow (ctx, id, label, lw)));
+    };
+    auto F = [this] () -> Flow& { return *static_cast<Flow*> (sceneOwned.add (new Flow())); };
+
+    const int s = ctx.selected;
+    if (s < 0)
+    {
+        st.heading ("FORMATION", &C ("formCentre", "Centre", 0));
+        st.add (R ("formRadius", "Radius"), kRowH); st.add (R ("formRotate", "Rotation"), kRowH);
+        st.add (R ("formSpread", "Spread"), kRowH); st.add (R ("formHeight", "Height"), kRowH);
+        st.add (R ("formWobble", "Wobble"), kRowH); st.add (R ("leadDb", "Sources level"), kRowH);
+        st.heading ("CENTRE PATH  (centre: on the path)", &C ("pathMode", "Path", 0));
+        st.add (R ("az"), kRowH); st.add (R ("el"), kRowH); st.add (R ("dist"), kRowH);
+        st.add (R ("speed"), kRowH); st.add (R ("pathSize"), kRowH);
+        auto& f = F(); f.add (*reverseT); f.add (*syncT); f.add (*loopT);
+        st.add (f, kRowH);
+        st.add (*syncDiv, kRowH);
+    }
+    else
+    {
+        const String n (s + 1), id = "s" + n;
+        st.heading ("SOURCE " + n, &C (id + "in", "Input", 0));
+        st.add (R (id + "lvl", "Level"), kRowH); st.add (R (id + "width", "Width"), kRowH);
+        st.add (R (id + "off", "Offset"), kRowH);
+        auto& f = F();
+        f.add (T (id + "follow", "Follows formation")); f.add (T (id + "mute", "Mute")); f.add (T (id + "solo", "Solo"));
+        st.add (f, kRowH);
+        st.heading ("OWN PATH  (when it does not follow)", &C (id + "path", "Path", 0));
+        st.add (R (id + "az", "Azimuth"), kRowH); st.add (R (id + "el", "Elevation"), kRowH); st.add (R (id + "dist", "Distance"), kRowH);
+        st.add (R (id + "speed", "Speed"), kRowH); st.add (R ("pathSize"), kRowH);
+        auto& f2 = F(); f2.add (*reverseT); f2.add (*syncT); f2.add (*loopT);
+        st.add (f2, kRowH);
+    }
+    st.heading ("SOUND", dopplerT.get());
+    st.add (R ("dopplerAmount", "Doppler amount"), kRowH); st.add (R ("smoothing"), kRowH);
+    st.add (R ("distLaw"), kRowH); st.add (R ("occlusion"), kRowH);
+    st.add (R ("focus"), kRowH); st.add (R ("nearField", "Near-field"), kRowH);
+    st.add (*airT, kRowH);
+    st.heading ("ROOM", &roomPreset);
+    st.add (R ("roomSize", "Size"), kRowH); st.add (R ("roomDecay"), kRowH); st.add (R ("roomDamp"), kRowH);
+    st.add (R ("reflDb"), kRowH); st.add (R ("revDb"), kRowH);
+    st.setSize (jmax (100, sceneViewport.getWidth() - 10), st.totalHeight());
+    st.resized();
+    st.repaint();
+}
+
 void Content::hint (const String& h)
 {
     if (! settings.hints) return;
@@ -1280,11 +1681,11 @@ void Content::showTab (int i)
 void Content::updateVisibility()
 {
     const bool s0 = tab == 0, s1 = tab == 1, s2 = tab == 2;
-    for (Component* c : std::initializer_list<Component*> { scene.get(), elevation.get(), pathModes.get(), &viewRange, &viewRangeLabel, sceneRight.get() })
+    for (Component* c : std::initializer_list<Component*> { scene.get(), elevation.get(), strip.get(), formationSeg.get(), &viewRange, &viewRangeLabel, &sceneViewport })
         c->setVisible (s0);
-    clearPath.setVisible (s0 && (int) proc.apvts.getRawParameterValue ("pathMode")->load() == migr::PathDrawn);
+    clearPath.setVisible (s0 && drawnPathInUse());
     swarmScene->setVisible (s1);
-    swarmRight->setVisible (s1);
+    swarmViewport.setVisible (s1);
     for (auto* b : behaviours) b->setVisible (s1);
     outLeft->setVisible (s2); outRight->setVisible (s2); layoutView->setVisible (s2); speakerTable->setVisible (s2);
 }
@@ -1322,6 +1723,14 @@ bool Content::keyPressed (const KeyPress& k)
     if (ch == 'h' || k.getKeyCode() == KeyPress::F1Key) { openHelp(); return true; }
     if (ch == 'd') { openDisplay(); return true; }
     if (ch == '1' || ch == '2' || ch == '3') { showTab (ch - '1'); return true; }
+    if (ch == '[' || ch == ']')
+    {
+        int i = ctx.selected + (ch == ']' ? 1 : -1);
+        if (i < -1) i = migr::kMaxSources - 1;
+        if (i >= migr::kMaxSources) i = -1;
+        selectSource (i);
+        return true;
+    }
     return false;
 }
 
@@ -1352,7 +1761,7 @@ void Content::timerCallback()
     auto* L = proc.activeLayout();
     const int outCh = e.viewOutChannels.load(), host = e.viewHostChannels.load();
     const auto& t = lnf.theme();
-    outChip.setText (L ? String (L->name) + "  |  " + String (outCh) + " ch" : String(), dontSendNotification);
+    outChip.setText (L ? "IN " + String (e.viewHostInputs.load()) + "  |  " + String (L->name) + "  |  " + String (outCh) + " ch" : String(), dontSendNotification);
     outChip.setColour (Label::textColourId, t.space);
 
     const int nan = e.nanEvents.load();
@@ -1376,7 +1785,7 @@ void Content::timerCallback()
     abA.setToggleState (proc.abSlot() == 0, dontSendNotification);
     abB.setToggleState (proc.abSlot() == 1, dontSendNotification);
 
-    if (tab == 0) clearPath.setVisible ((int) proc.apvts.getRawParameterValue ("pathMode")->load() == migr::PathDrawn);
+    if (tab == 0) clearPath.setVisible (drawnPathInUse());
 
     if (tab == 2 && L != nullptr)
     {
@@ -1427,19 +1836,24 @@ void Content::resized()
 
     // scene
     auto m = main;
+    strip->setBounds (m.removeFromTop (58));
     auto right = m.removeFromRight (470);
-    sceneRight->setBounds (right.withTrimmedTop (4));
-    swarmRight->setBounds (right.withTrimmedTop (4));
+    sceneViewport.setBounds (right.withTrimmedTop (2));
+    sceneRight->setSize (right.getWidth() - 10, sceneRight->totalHeight());
     auto left = m;
-    auto tool = left.removeFromTop (48).reduced (12, 8);
+    auto tool = left.removeFromTop (44).reduced (12, 6);
     viewRange.setBounds (tool.removeFromRight (90));
     viewRangeLabel.setBounds (tool.removeFromRight (44));
     clearPath.setBounds (tool.removeFromRight (140).reduced (4, 0));
-    pathModes->setBounds (tool);
-    elevation->setBounds (left.removeFromBottom (96));
+    formationSeg->setBounds (tool);
+    elevation->setBounds (left.removeFromBottom (90));
     scene->setBounds (left);
 
-    auto sl = m;
+    auto m2 = main;
+    auto right2 = m2.removeFromRight (470);
+    swarmViewport.setBounds (right2.withTrimmedTop (2));
+    swarmRight->setSize (right2.getWidth() - 10, swarmRight->totalHeight());
+    auto sl = m2;
     auto btool = sl.removeFromTop (48).reduced (12, 8);
     const int bw = btool.getWidth() / jmax (1, behaviours.size());
     for (auto* b : behaviours) b->setBounds (btool.removeFromLeft (bw).reduced (3, 0));
@@ -1472,15 +1886,22 @@ void Content::paint (Graphics& g)
     g.drawText ("Life Pass Filter", 20, 34, 200, 14, Justification::left);
     // panels
     g.setColour (t.panel);
-    if (tab == 0 || tab == 1) g.fillRect (main.withTrimmedLeft (main.getWidth() - 470));
+    if (tab == 1) g.fillRect (main.withTrimmedLeft (main.getWidth() - 470));
+    if (tab == 0) { g.fillRect (main.withHeight (58)); g.fillRect (main.withTrimmedTop (58).withTrimmedLeft (main.getWidth() - 470)); }
     if (tab == 2) { g.fillRect (main.withWidth (360)); g.fillRect (main.withTrimmedLeft (main.getWidth() - 420)); }
     g.setColour (t.line);
-    if (tab == 0 || tab == 1)
+    if (tab == 1)
     {
         g.drawVerticalLine (main.getRight() - 470, (float) main.getY(), (float) main.getBottom());
         g.drawHorizontalLine (main.getY() + 48, 0.0f, (float) (main.getRight() - 470));
     }
-    if (tab == 0) g.drawHorizontalLine (main.getBottom() - 96, 0.0f, (float) (main.getRight() - 470));
+    if (tab == 0)
+    {
+        g.drawHorizontalLine (main.getY() + 58, 0.0f, (float) kW);
+        g.drawVerticalLine (main.getRight() - 470, (float) main.getY() + 58, (float) main.getBottom());
+        g.drawHorizontalLine (main.getY() + 58 + 44, 0.0f, (float) (main.getRight() - 470));
+        g.drawHorizontalLine (main.getBottom() - 90, 0.0f, (float) (main.getRight() - 470));
+    }
     if (tab == 2)
     {
         g.drawVerticalLine (360, (float) main.getY(), (float) main.getBottom());

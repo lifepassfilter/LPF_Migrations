@@ -5,6 +5,7 @@ using namespace migr;
 
 namespace
 {
+    const juce::String DEGREE (juce::CharPointer_UTF8 ("\xc2\xb0"));
     using APF = juce::AudioParameterFloat;
     using APC = juce::AudioParameterChoice;
     using APB = juce::AudioParameterBool;
@@ -52,17 +53,42 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
     auto add = [&p] (auto* x) { p.emplace_back (x); };
 
-    // lead source
-    add (new APF (pid ("az"), "Azimuth", NR (-180.0f, 180.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
-    add (new APF (pid ("el"), "Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
-    add (new APF (pid ("dist"), "Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 3.0f, unit ("m", 1)));
-    add (new APF (pid ("width"), "Width", NR (0.0f, 180.0f, 0.1f), 0.0f, unit (juce::CharPointer_UTF8 ("\xc2\xb0"), 0)));
+    // sources (16): input, level, mute / solo, formation, own placement and path
+    const auto inputs = sourceInputNames();
+    for (int n = 1; n <= kMaxSources; ++n)
+    {
+        const juce::String id = "s" + juce::String (n), nm = "Source " + juce::String (n) + " ";
+        add (new APC (pid (id + "in"), nm + "Input", inputs, n));
+        add (new APF (pid (id + "lvl"), nm + "Level", NR (-60.0f, 12.0f, 0.1f), 0.0f, decibels (true)));
+        add (new APB (pid (id + "mute"), nm + "Mute", false));
+        add (new APB (pid (id + "solo"), nm + "Solo", false));
+        add (new APB (pid (id + "follow"), nm + "Follows Formation", true));
+        add (new APF (pid (id + "off"), nm + "Offset in Formation", NR (-180.0f, 180.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+        add (new APF (pid (id + "width"), nm + "Width", NR (0.0f, 180.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+        add (new APF (pid (id + "az"), nm + "Azimuth", NR (-180.0f, 180.0f, 0.1f), (n - 1) * 22.5f > 180.0f ? (n - 1) * 22.5f - 360.0f : (n - 1) * 22.5f, unit (DEGREE, 0)));
+        add (new APF (pid (id + "el"), nm + "Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+        add (new APF (pid (id + "dist"), nm + "Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 4.0f, unit ("m", 1)));
+        add (new APC (pid (id + "path"), nm + "Path", pathModeNames(), PathFree));
+        add (new APF (pid (id + "speed"), nm + "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
+    }
     add (new APF (pid ("focus"), "Focus", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     add (new APF (pid ("nearField"), "Near-field Boost", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
-    add (new APB (pid ("leadOn"), "Lead Source", true));
-    add (new APF (pid ("leadDb"), "Lead Level", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
+    add (new APB (pid ("leadOn"), "Hear the Sources", false));
+    add (new APF (pid ("leadDb"), "Sources Level", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
 
-    // motion
+    // formation
+    add (new APC (pid ("formation"), "Formation", formationNames(), FormCircle));
+    add (new APC (pid ("formCentre"), "Formation Centre", centreNames(), 0));
+    add (new APF (pid ("formRadius"), "Formation Radius", skewed (0.3f, 60.0f, 6.0f, 0.01f), 6.0f, unit ("m", 1)));
+    add (new APF (pid ("formRotate"), "Formation Rotation", NR (-2.0f, 2.0f, 0.001f, 0.6f, true), 0.05f, unit ("turn/s", 2)));
+    add (new APF (pid ("formSpread"), "Formation Spread", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
+    add (new APF (pid ("formHeight"), "Formation Height", NR (-60.0f, 60.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+    add (new APF (pid ("formWobble"), "Formation Wobble", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+
+    // group path: where the formation centre goes when it is "on the path"
+    add (new APF (pid ("az"), "Path Azimuth", NR (-180.0f, 180.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+    add (new APF (pid ("el"), "Path Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+    add (new APF (pid ("dist"), "Path Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 6.0f, unit ("m", 1)));
     add (new APC (pid ("pathMode"), "Path", pathModeNames(), PathFree));
     add (new APF (pid ("speed"), "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
     add (new APF (pid ("pathSize"), "Path Size", skewed (1.0f, 200.0f, 20.0f, 0.1f), 20.0f, unit ("m", 1)));
@@ -105,7 +131,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APC (pid ("swarmSource"), "Swarm Source", swarmSourceNames(), SrcLive));
     add (new APB (pid ("agentDoppler"), "Per-agent Doppler", true));
     add (new API (pid ("seed"), "Seed", 1, 999, 1));
-    add (new APF (pid ("swarmDb"), "Swarm Level", NR (-24.0f, 12.0f, 0.1f), 0.0f, decibels()));
+    add (new APF (pid ("swarmDb"), "Swarm Level", NR (-24.0f, 24.0f, 0.1f), 0.0f, decibels()));
+    add (new APC (pid ("swarmLayout"), "Swarm Layout", layoutNames(), LayoutFlock));
+    add (new APF (pid ("stadiumSize"), "Stadium Size", skewed (40.0f, 400.0f, 180.0f, 1.0f), 200.0f, unit ("m", 0)));
+    add (new API (pid ("tiers"), "Tiers", 1, 4, 3));
+    add (new APC (pid ("listenerPos"), "Listener", listenerNames(), 0));
+    add (new APF (pid ("mass"), "Mass Layer", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+    add (new APF (pid ("swell"), "Swell", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+    add (new APF (pid ("swellSec"), "Swell Speed", skewed (2.0f, 60.0f, 12.0f, 0.1f), 12.0f, unit ("s", 1)));
+    add (new APF (pid ("wave"), "Wave", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+    add (new APF (pid ("chant"), "Chant Sync", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
 
     // output & safety
     juce::StringArray outs;
@@ -127,12 +162,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
 
 juce::StringArray MigrationsProcessor::roomPresetNames()
 {
-    return { "Dry (no room)", "Small room", "Studio", "Medium hall", "Large hall", "Cathedral", "Forest", "Open field" };
+    return { "Dry (no room)", "Small room", "Studio", "Medium hall", "Large hall", "Cathedral", "Forest", "Open field", "Stadium" };
 }
 
 juce::StringArray MigrationsProcessor::swarmPresetNames()
 {
-    return { "Murmuration", "Crowd", "Insects", "Rain", "Choir" };
+    return { "Murmuration", "Crowd", "Stadium", "Insects", "Rain", "Choir" };
 }
 
 // VST3 cannot describe a bus of "N discrete channels" (JUCE has no VST3 speaker
@@ -151,10 +186,14 @@ static juce::AudioChannelSet defaultOutputBus (int channels)
 //==============================================================================
 MigrationsProcessor::MigrationsProcessor()
     : AudioProcessor (BusesProperties()
-                          .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                          .withInput  ("Input",  defaultOutputBus (kMaxInputs), true)
                           .withOutput ("Output", defaultOutputBus (Spatial::maxChannels), true)),
       apvts (*this, nullptr, "MIGRATIONS", createLayout())
 {
+    static const char* const fields[12] = { "in", "lvl", "mute", "solo", "follow", "off", "width", "az", "el", "dist", "path", "speed" };
+    for (int n = 0; n < kMaxSources; ++n)
+        for (int k = 0; k < 12; ++k)
+            srcParam[(size_t) n][(size_t) k] = apvts.getRawParameterValue ("s" + juce::String (n + 1) + fields[k]);
     refreshLayout (true);
     startTimerHz (20);
 }
@@ -173,8 +212,10 @@ bool MigrationsProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
     // accepted, the plugin would stay at 2 outputs. Refusing keeps the default bus, and the
     // host routes outputs 1..N to the track channels.
     if (wrapperType == wrapperType_VST3 && out != defaultOutputBus (Spatial::maxChannels)) return false;
+    // inputs: up to 16 (VST3: the 16-channel bus only, for the same reason)
     const auto in = layouts.getMainInputChannelSet();
-    return in.isDisabled() || in == juce::AudioChannelSet::stereo() || in == juce::AudioChannelSet::mono();
+    if (wrapperType == wrapperType_VST3) return in.isDisabled() || in == defaultOutputBus (kMaxInputs);
+    return in.isDisabled() || in.size() <= kMaxInputs;
 }
 
 void MigrationsProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -192,7 +233,20 @@ void MigrationsProcessor::readParams (Params& p) const
     auto i = [&f]   (const char* id) { return (int) std::lround (f (id)); };
     auto b = [&f]   (const char* id) { return f (id) > 0.5f; };
 
-    p.az = f ("az"); p.el = f ("el"); p.dist = f ("dist"); p.width = f ("width"); p.focus = f ("focus");
+    for (int n = 0; n < kMaxSources; ++n)
+    {
+        const auto& q = srcParam[(size_t) n];
+        auto& sp = p.src[(size_t) n];
+        sp.input = (int) std::lround (q[0]->load()); sp.levelDb = q[1]->load() <= -59.5f ? -200.0f : q[1]->load();
+        sp.mute = q[2]->load() > 0.5f; sp.solo = q[3]->load() > 0.5f; sp.follow = q[4]->load() > 0.5f;
+        sp.offset = q[5]->load(); sp.width = q[6]->load(); sp.az = q[7]->load(); sp.el = q[8]->load();
+        sp.dist = q[9]->load(); sp.pathMode = (int) std::lround (q[10]->load()); sp.speed = q[11]->load();
+    }
+    p.formation = i ("formation"); p.formAroundYou = i ("formCentre") == 0; p.formRadius = f ("formRadius");
+    p.formRotate = f ("formRotate"); p.formSpread = f ("formSpread"); p.formHeight = f ("formHeight"); p.formWobble = f ("formWobble");
+    p.swarmLayout = i ("swarmLayout"); p.stadiumSize = f ("stadiumSize"); p.tiers = i ("tiers"); p.listenerPos = i ("listenerPos");
+    p.mass = f ("mass"); p.swell = f ("swell"); p.swellSec = f ("swellSec"); p.wave = f ("wave"); p.chant = f ("chant");
+    p.az = f ("az"); p.el = f ("el"); p.dist = f ("dist"); p.focus = f ("focus");
     p.nearField = f ("nearField"); p.leadOn = b ("leadOn"); p.leadDb = f ("leadDb");
     p.pathMode = i ("pathMode"); p.speed = f ("speed"); p.pathSize = f ("pathSize"); p.smoothingMs = f ("smoothing");
     p.reverse = b ("reverse"); p.sync = b ("sync"); p.syncIndex = i ("syncDiv"); p.loopDrawn = b ("loopDrawn");
@@ -229,7 +283,7 @@ void MigrationsProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
             if (auto ts = pos->getTimeSignature()) { tr.numerator = ts->numerator; tr.denominator = ts->denominator; }
         }
 
-    engine.process (buffer, getTotalNumInputChannels(), tr, params);
+    engine.process (buffer, juce::jmin (kMaxInputs, getTotalNumInputChannels()), tr, params);
 
     // CPU guard: when a block takes too long, play fewer agents; give them back slowly
     const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
@@ -309,8 +363,9 @@ void MigrationsProcessor::applyRoomPreset (int i)
         { 50, 6.0f, 0.3f, -16, -12 },    // cathedral
         { 40, 0.9f, 0.85f, -22, -20 },   // forest: few reflections, soft diffuse tail
         { 60, 0.3f, 0.9f, -30, -40 },    // open field: ground reflection only, nearly dry
+        { 60, 2.4f, 0.65f, -14, -14 },   // stadium: far stands answer, long dark tail
     };
-    const auto& x = r[juce::jlimit (0, 7, i)];
+    const auto& x = r[juce::jlimit (0, 8, i)];
     setParam ("roomSize", x.size); setParam ("roomDecay", x.decay); setParam ("roomDamp", x.damp);
     setParam ("reflDb", x.refl); setParam ("revDb", x.rev);
 }
@@ -321,17 +376,38 @@ void MigrationsProcessor::applySwarmPreset (int i)
     static const S s[] = {
         { 96, 14, 8, 0.7f, 0.35f, 0.85f, 0.25f, 0.5f, 0.45f, 30, 150, 6, 1.0f, 180, SrcLive },     // murmuration
         { 64, 10, 1.2f, 0.2f, 0.8f, 0.1f, 0.6f, 0.3f, 0.05f, 150, 1200, 9, 0.8f, 600, SrcGrains }, // crowd
+        { 256, 40, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 300, 2000, 9, 0.7f, 600, SrcGrains },  // stadium
         { 128, 3, 6, 0.4f, 0.5f, 0.2f, 1.0f, 0.7f, 0.8f, 400, 80, 12, 0.6f, 60, SrcGrains },      // insects
         { 200, 20, 0.5f, 0.0f, 1.0f, 0.0f, 0.2f, 0.2f, 0.9f, 600, 1500, 18, 0.25f, 25, SrcGrains }, // rain
         { 24, 6, 0.3f, 0.5f, 0.9f, 0.3f, 0.2f, 0.6f, 0.1f, 15, 40, 3, 1.0f, 400, SrcLive },       // choir
     };
-    const auto& x = s[juce::jlimit (0, 4, i)];
+    const auto& x = s[juce::jlimit (0, 5, i)];
+    const bool stadium = i == 2;
     setParam ("agents", x.agents); setParam ("spread", x.spread); setParam ("swarmSpeed", x.speed);
     setParam ("cohesion", x.coh); setParam ("separation", x.sep); setParam ("alignment", x.ali);
     setParam ("wander", x.wan); setParam ("attract", x.att); setParam ("height", x.height);
     setParam ("pitchJitter", x.pitch); setParam ("timeSpread", x.time); setParam ("levelSpread", x.level);
     setParam ("density", x.dens); setParam ("grainMs", x.grain); setParam ("swarmSource", (float) x.src);
+    setParam ("swarmLayout", stadium ? (float) LayoutStadium : (float) LayoutFlock);
+    setParam ("mass", stadium ? 0.7f : 0.0f);
+    setParam ("swell", stadium ? 0.45f : 0.0f);
+    setParam ("wave", stadium ? 0.3f : 0.0f);
+    setParam ("chant", 0.0f);
+    if (stadium) { setParam ("swarmDb", 6.0f); applyRoomPreset (8); }
     setParam ("swarmOn", 1.0f);
+}
+
+void MigrationsProcessor::applyInputMap (int mode)
+{
+    // 0: one source per input, 1: one source per stereo pair, 2: everything in source 1
+    for (int n = 1; n <= kMaxSources; ++n)
+    {
+        int choice = 0;
+        if (mode == 0) choice = n;
+        else if (mode == 1) choice = n <= kMaxInputs / 2 ? kMaxInputs + n : 0;
+        else choice = n == 1 ? kInputChoices - 1 : 0;
+        setParam ("s" + juce::String (n) + "in", (float) choice);
+    }
 }
 
 void MigrationsProcessor::switchAB (int slot)

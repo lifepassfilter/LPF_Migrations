@@ -44,7 +44,12 @@ struct Ctx
     Settings& settings;
     LookAndFeel& lnf;
     std::function<void (const juce::String&)> hint;
+    int selected = -1;                       // -1 = all sources (formation), 0..15 = one source
+    std::function<void (int)> select;        // changes the selection everywhere
 };
+
+// Colours of the 16 sources: two lightness bands, and every source also shows its number.
+juce::Colour sourceColour (int i, const Theme&);
 
 //==============================================================================
 // Reports hover and keyboard focus so the hint bar follows both.
@@ -125,6 +130,8 @@ public:
     void heading (const juce::String& text, juce::Component* right = nullptr);
     void add (juce::Component& c, int height);
     void gap (int h);
+    void clear();
+    int totalHeight() const;
     void resized() override;
     void paint (juce::Graphics&) override;
 private:
@@ -148,12 +155,18 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
     void focusGained (FocusChangeType) override;
     float range = 20.0f;   // metres from the centre to the outer ring
+    float effRange = 20.0f; // the range drawn (the swarm view zooms out to show a whole stadium)
 private:
     Ctx& ctx;
     bool swarm;
-    int dragPoint = -1;
+    int dragPoint = -1, dragSource = -1;
     bool dragging = false, heightDrag = false;
-    float dragStartEl = 0.0f;
+    float dragStartEl = 0.0f, dragStartAngle = 0.0f, dragStartOffset = 0.0f;
+    int frame = 0;
+    int sourceAt (juce::Point<float>) const;
+    bool follows (int i) const;
+    juce::String target (const char* field) const;   // parameter the scene edits for the selection
+    bool drawnEditable() const;
     juce::Point<float> toScreen (float x, float y) const;
     juce::Point<float> toWorld (juce::Point<float>) const;
     juce::Rectangle<float> plot() const;
@@ -161,6 +174,8 @@ private:
     int pointAt (juce::Point<float>) const;
     float p (const char* id) const;
     void set (const char* id, float v);
+    void set (const juce::String& id, float v);
+    float p (const juce::String& id) const;
     void gesture (bool start);
     void updateDescription();
     void timerCallback() override;
@@ -179,7 +194,23 @@ public:
 private:
     Ctx& ctx;
     void setFrom (juce::Point<float>);
+    juce::String paramId() const;
     void timerCallback() override { repaint(); }
+};
+
+// ALL + the 16 sources: number, colour, input, playing / silent / muted.
+class SourceStrip : public juce::Component, private juce::Timer
+{
+public:
+    explicit SourceStrip (Ctx&);
+    void resized() override;
+    void paint (juce::Graphics&) override;
+private:
+    Ctx& ctx;
+    juce::OwnedArray<Hinted<juce::TextButton>> buttons;   // 0 = ALL
+    juce::TextButton inputs { "Inputs..." };
+    juce::Label count;
+    void timerCallback() override;
 };
 
 class Meters : public juce::Component, private juce::Timer
@@ -294,7 +325,13 @@ private:
     // scene tab
     std::unique_ptr<SceneView> scene, swarmScene;
     std::unique_ptr<ElevationView> elevation;
-    std::unique_ptr<Segmented> pathModes;
+    std::unique_ptr<Segmented> formationSeg;
+    std::unique_ptr<SourceStrip> strip;
+    juce::Viewport sceneViewport, swarmViewport;
+    juce::OwnedArray<juce::Component> sceneOwned;
+    void rebuildSceneRight();
+    void selectSource (int);
+    bool drawnPathInUse() const;
     juce::TextButton clearPath { "Clear drawn path" };
     juce::ComboBox viewRange;
     juce::Label viewRangeLabel;
@@ -308,7 +345,7 @@ private:
     std::unique_ptr<Stack> swarmRight;
     juce::OwnedArray<Hinted<juce::TextButton>> behaviours;
     std::unique_ptr<ToggleRow> swarmOnT, agentDopT, leadOnT;
-    std::unique_ptr<ChoiceRow> sourceC;
+    std::unique_ptr<ChoiceRow> sourceC, layoutC, listenerC;
 
     // output tab
     std::unique_ptr<Stack> outLeft, outRight;

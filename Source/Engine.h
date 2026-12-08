@@ -1,8 +1,10 @@
 // Migrations (Life Pass Filter) — the audio engine.
 //
-// One lead source (the track's audio) placed or moved along a path, with Doppler, distance,
-// air absorption, occlusion and a virtual room; and a swarm of up to 256 agents that copy the
-// input (live, or as grains) and fly around the lead like a flock, a crowd or insects.
+// Up to 16 inputs feed up to 16 sources. Sources move together in a formation (circle,
+// line, grid, random swarm) or each on its own path, with Doppler, distance, air absorption,
+// occlusion and a virtual room. A swarm of up to 256 agents copies the sources and flies
+// like a flock, or sits in the stands of a stadium; a "mass" layer adds thousands more voices
+// as a diffuse roar.
 //
 // Everything runs in fixed control steps of kCtrl samples, independent of the host block
 // size, so the same settings at the same song position always give the same result.
@@ -20,13 +22,19 @@
 namespace migr
 {
 constexpr int   kMaxAgents     = 256;
+constexpr int   kMaxInputs     = 16;
+constexpr int   kMaxSources    = 16;
+constexpr int   kMixChannel    = kMaxInputs;          // history channel holding the mix of all inputs
+constexpr int   kHistChannels  = kMaxInputs + 1;
 constexpr int   kCtrl          = 32;      // control step, samples
 constexpr int   kMaxPathPoints = 16;
 constexpr int   kRevLines      = 16;
 constexpr int   kBedPoints     = 50;      // internal sphere the swarm is panned onto for Ambisonics
+constexpr int   kMassStreams   = 32;
+constexpr int   kMassGrains    = 3;
 constexpr int   kLookahead     = 64;      // safety limiter look-ahead (reported as latency)
 constexpr float kSoundSpeed    = 343.0f;
-constexpr float kHistorySec    = 6.0f;
+constexpr float kHistorySec    = 4.0f;
 constexpr float kMinDist       = 0.3f;
 
 enum PathMode { PathFree, PathOrbit, PathPassBy, PathFigure8, PathRandomWalk, PathDrawn, numPathModes };
@@ -35,6 +43,30 @@ inline juce::StringArray syncNames()        { return { "1/2 bar", "1 bar", "2 ba
 inline float syncBars (int i)               { static const float b[] = { 0.5f, 1, 2, 4, 8, 16 }; return b[juce::jlimit (0, 5, i)]; }
 enum SwarmSource { SrcLive, SrcGrains };
 inline juce::StringArray swarmSourceNames() { return { "Live input", "Grains from input" }; }
+enum Formation { FormCircle, FormLine, FormGrid, FormRandom, FormOff, numFormations };
+inline juce::StringArray formationNames()   { return { "Circle", "Line", "Grid", "Random swarm", "Off" }; }
+inline juce::StringArray centreNames()      { return { "Around you", "On the path" }; }
+enum SwarmLayout { LayoutFlock, LayoutStadium };
+inline juce::StringArray layoutNames()      { return { "Flock", "Stadium" }; }
+inline juce::StringArray listenerNames()    { return { "On the pitch", "In the stands" }; }
+
+// Source input choice: 0 = off, 1..16 = one input, 17..24 = a stereo pair, 25 = the mix of all inputs.
+inline juce::StringArray sourceInputNames()
+{
+    juce::StringArray s { "Off" };
+    for (int i = 1; i <= kMaxInputs; ++i) s.add ("In " + juce::String (i));
+    for (int i = 1; i <= kMaxInputs; i += 2) s.add ("In " + juce::String (i) + "-" + juce::String (i + 1));
+    s.add ("All inputs (mix)");
+    return s;
+}
+constexpr int kInputChoices = 1 + kMaxInputs + kMaxInputs / 2 + 1;
+inline void decodeInput (int choice, int& ch0, int& ch1)
+{
+    if (choice <= 0 || choice >= kInputChoices) { ch0 = ch1 = -1; return; }
+    if (choice <= kMaxInputs) { ch0 = ch1 = choice - 1; return; }
+    if (choice < kInputChoices - 1) { ch0 = (choice - kMaxInputs - 1) * 2; ch1 = ch0 + 1; return; }
+    ch0 = ch1 = kMixChannel;
+}
 
 struct Transport
 {
@@ -45,15 +77,31 @@ struct Transport
 
 struct PathPoint { float x = 0, y = 0, z = 0; };
 
+// What a path needs to know: where it is anchored and how big it is.
+struct PathShape { float az = 0, el = 0, dist = 3, size = 20; int seed = 1; bool loop = true; };
+
+struct SourceParams
+{
+    int   input = 0;
+    float levelDb = 0, offset = 0, width = 0, az = 0, el = 0, dist = 4, speed = 5;
+    bool  mute = false, solo = false, follow = true;
+    int   pathMode = PathFree;
+};
+
 struct Params
 {
-    // lead source
-    float az = 0, el = 0, dist = 3, width = 0, focus = 1, nearField = 0;
-    bool  leadOn = true;
-    float leadDb = 0;
-    // motion
+    // sources
+    std::array<SourceParams, kMaxSources> src;
+    bool  leadOn = false;              // with the swarm on: also hear the sources themselves
+    float leadDb = 0, focus = 1, nearField = 0;
+    // formation
+    int   formation = FormCircle;
+    bool  formAroundYou = true;
+    float formRadius = 6, formRotate = 0.05f, formSpread = 1, formHeight = 0, formWobble = 0;
+    // group path (the formation centre when it is "on the path")
+    float az = 0, el = 0, dist = 6;
     int   pathMode = PathFree;
-    float speed = 5, pathSize = 10, smoothingMs = 60;
+    float speed = 5, pathSize = 20, smoothingMs = 60;
     bool  reverse = false, sync = false;
     int   syncIndex = 1;
     bool  loopDrawn = true;
@@ -64,6 +112,7 @@ struct Params
     float roomSize = 12, roomDecay = 1.2f, roomDamp = 0.4f, reflDb = -12, revDb = -20;
     // swarm
     bool  swarmOn = false;
+    int   swarmLayout = LayoutFlock;
     int   agents = 48;
     float spread = 8, swarmSpeed = 4, cohesion = 0.5f, separation = 0.4f, alignment = 0.6f, wander = 0.3f,
           attract = 0.5f, height = 0.3f;
@@ -71,6 +120,10 @@ struct Params
     int   swarmSource = SrcLive, seed = 1;
     bool  agentDoppler = true;
     float swarmDb = 0;
+    // stadium & crowd
+    float stadiumSize = 200;
+    int   tiers = 3, listenerPos = 0;
+    float mass = 0, swell = 0, swellSec = 12, wave = 0, chant = 0;
     // output & safety
     float outDb = 0, ceilingDb = -0.3f;
     bool  softClip = true, dcBlock = true, lfe = false, muteMismatch = false, fadeIn = true;
@@ -91,6 +144,11 @@ public:
         bed = Spatial::buildCustom (bedLayout, "bed", err);
         for (auto& a : viewAgent) { a[0].store (0); a[1].store (0); a[2].store (0); }
         for (auto& v : viewAgentOn) v.store (false);
+        for (auto& s : viewSrc) { s[0].store (0); s[1].store (3); s[2].store (0); }
+        for (auto& v : viewSrcOn) v.store (false);
+        for (auto& v : viewSrcPitch) v.store (1.0f);
+        for (auto& v : viewSrcSpeed) v.store (0.0f);
+        for (auto& v : viewInputSeen) v.store (false);
         for (auto& m : meters) m.store (0.0f);
     }
 
@@ -115,9 +173,8 @@ public:
     {
         sr = sampleRate;
         histLen = juce::nextPowerOfTwo ((int) (kHistorySec * sr) + 4096);
-        hist[0].assign ((size_t) histLen, 0.0f);
-        hist[1].assign ((size_t) histLen, 0.0f);
-        roomLen = juce::nextPowerOfTwo ((int) (0.6 * sr) + 64);
+        for (auto& h : hist) h.assign ((size_t) histLen, 0.0f);
+        roomLen = juce::nextPowerOfTwo ((int) (0.9 * sr) + 64);
         roomLine.assign ((size_t) roomLen, 0.0f);
         revLen = juce::nextPowerOfTwo ((int) (0.5 * sr) + 64);
         for (auto& l : revLine) l.assign ((size_t) revLen, 0.0f);
@@ -149,12 +206,12 @@ public:
         const int outCh = layout != nullptr ? layout->outChannels : 0;
         viewOutChannels.store (outCh);
         viewHostChannels.store (nch);
+        viewHostInputs.store (juce::jmin (numIn, kMaxInputs));
         const bool mismatch = outCh > nch;
         viewMismatch.store (mismatch);
 
-        const float* in[2] = { numIn > 0 ? io.getReadPointer (0) : nullptr,
-                               numIn > 1 ? io.getReadPointer (1) : (numIn > 0 ? io.getReadPointer (0) : nullptr) };
-        inputStereo = numIn > 1;
+        const float* in[kMaxInputs] {};
+        for (int c = 0; c < kMaxInputs; ++c) in[c] = c < juce::jmin (numIn, nch) ? io.getReadPointer (c) : nullptr;
 
         for (int pos = 0; pos < n; )
         {
@@ -167,154 +224,31 @@ public:
         publishMeters (nch);
     }
 
-    //--------------------------------------------------------------------------
-    // Display state (written by the audio thread, read by the editor)
-    std::atomic<float> viewX { 0 }, viewY { 3 }, viewZ { 0 }, viewSpeed { 0 }, viewPitch { 1 };
-    std::atomic<float> viewAX { 0 }, viewAY { 3 }, viewAZ { 0 };     // swarm centre
-    std::array<std::array<std::atomic<float>, 3>, kMaxAgents> viewAgent;
-    std::array<std::atomic<bool>, kMaxAgents> viewAgentOn;
-    std::array<std::atomic<float>, Spatial::maxChannels> meters;
-    std::atomic<int>   viewOutChannels { 2 }, viewHostChannels { 2 }, viewActiveAgents { 0 };
-    std::atomic<bool>  viewMismatch { false };
-    std::atomic<int>   nanEvents { 0 };
-    std::atomic<float> viewLimiterDb { 0 };
-
-private:
-    //==========================================================================
-    struct Agent
-    {
-        float pos[3] {}, vel[3] {};
-        float level = 1, pitch = 1, timeOffset = 0;   // pitch ratio, offset in samples
-        int   channel = 0, hint = -1;
-        bool  active = false;
-        float fade = 0, fadeTarget = 0;
-        // per control step: previous and current targets (interpolated per sample)
-        float d0 = 0, d1 = 0, g0 = 0, g1 = 0, a0 = 1, a1 = 1;
-        Spatial::SparseGains s0, s1;
-        float lp = 0;
-        float sawPhase = 0;
-        // events (density / grains)
-        int   evLeft = 0, evLen = 1, evIndex = 0;
-        bool  evOn = true;
-        float grainStart = 0;   // grains: read offset at event start (samples)
-        int   evPos = 0;
-    };
-
-    //==========================================================================
-    void resetState (bool withFadeIn)
-    {
-        for (auto& h : hist) std::fill (h.begin(), h.end(), 0.0f);
-        std::fill (roomLine.begin(), roomLine.end(), 0.0f);
-        std::fill (preLine.begin(), preLine.end(), 0.0f);
-        for (auto& l : revLine) std::fill (l.begin(), l.end(), 0.0f);
-        for (auto& c : chanDelay) std::fill (c.begin(), c.end(), 0.0f);
-        for (auto& b : binLine) b.fill (0.0f);
-        for (auto& l : limLine) l.fill (0.0f);
-        revLp.fill (0.0f);
-        binLp.fill ({});
-        dcX.fill (0.0f); dcY.fill (0.0f);
-        lfeZ1 = lfeZ2 = 0.0f;
-        leadLp[0] = leadLp[1] = leadNf[0] = leadNf[1] = 0.0f;
-        reflLp.fill (0.0f);
-        limPeak.fill (0.0f);
-        limGain = 1.0f;
-        for (auto& a : agent) { a = Agent(); }
-        agentsSeeded = -1;
-        ctrlPos = 0;
-        histW = roomW = preW = revW = binW = limW = chanW = 0;
-        leadInit = false;
-        globalFade = withFadeIn && P.fadeIn ? 0.0f : 1.0f;
-        if (! withFadeIn) globalFade = 1.0f;
-        fadeInPending = withFadeIn;
-        pathU = 0.0;
-        tick = 0;
-        swarmInit = false; reflInit = false; revActive = false;
-        revDelay.fill (0.0f);
-        leadJumping = false; leadSnapPending = false; leadJumpFade = 1.0f; leadSnap = true;
-        nfCoef = onePole (200.0f);
-        for (auto& g : leadG) for (auto& v : g) v = 0.0f;
-    }
-
-    // Static matrices that depend on the layout only.
-    void setupLayout()
-    {
-        const auto& L = *layout;
-        const int B = L.buses;
-        // reverb: 16 lines spread over the sphere, slightly blurred
-        for (int i = 0; i < kRevLines; ++i)
-        {
-            float g[Spatial::maxBuses] {};
-            L.gains (revDirs[(size_t) i].az + 11.0f, revDirs[(size_t) i].el, 0.7f, g);
-            for (int b = 0; b < Spatial::maxBuses; ++b) revGain[(size_t) i][(size_t) b] = b < B ? g[b] : 0.0f;
-        }
-        // swarm bed -> buses (Ambisonics only)
-        if (L.kind == Spatial::Kind::ambisonics)
-            for (int i = 0; i < kBedPoints; ++i)
-            {
-                float g[Spatial::maxBuses] {};
-                L.gains (bedLayout[(size_t) i].az, bedLayout[(size_t) i].el, 1.0f, g);
-                for (int b = 0; b < Spatial::maxBuses; ++b) bedGain[(size_t) i][(size_t) b] = b < B ? g[b] : 0.0f;
-            }
-        // binaural head model for the virtual speakers
-        if (L.kind == Spatial::Kind::binaural)
-            for (int v = 0; v < (int) L.speakers.size() && v < 64; ++v)
-            {
-                const float az = L.speakers[(size_t) v].az, el = L.speakers[(size_t) v].el;
-                const float lat = std::sin (az * 0.0174533f) * std::cos (el * 0.0174533f);     // + = right
-                const float theta = std::asin (juce::jlimit (-1.0f, 1.0f, std::abs (lat)));
-                const float itd = 0.0875f / kSoundSpeed * (theta + std::sin (theta)) * (float) sr;  // samples
-                const float back = juce::jmax (0.0f, -std::cos (az * 0.0174533f)) * std::cos (el * 0.0174533f);
-                for (int e = 0; e < 2; ++e)
-                {
-                    const float side = e == 0 ? -lat : lat;          // >0: the source is on this ear's side
-                    auto& m = bin[(size_t) v][(size_t) e];
-                    m.delay = side < 0.0f ? itd : 0.0f;
-                    m.shadow = juce::Decibels::decibelsToGain (side < 0 ? -14.0f * -side : 2.5f * side);
-                    m.lowGain = juce::Decibels::decibelsToGain (side < 0 ? -2.0f * -side : 1.0f * side);
-                    m.pinna = juce::Decibels::decibelsToGain (3.0f * std::sin (el * 0.0174533f) - 4.0f * back);
-                }
-            }
-        // gains of the lead and reflections start from silence
-        for (auto& g : leadG) for (auto& v : g) v = 0.0f;
-        for (auto& g : reflG) for (auto& v : g) v = 0.0f;
-        for (auto& a : agent) { a.s0.n = a.s1.n = 0; a.hint = -1; }
-        for (auto& c : chanDelay) std::fill (c.begin(), c.end(), 0.0f);
-        for (auto& b : binLine) b.fill (0.0f);
-    }
-
-    //==========================================================================
-    // Path
-    static float frac (float x) { return x - std::floor (x); }
-
-public:
-    // Where a path puts the lead at t (0..1). Also used by the editor to draw the path.
-    static void pathPosition (const Params& P, const PathPoint* path, int pathCount, int mode, double t, float out[3])
+    // Where a path puts a point at t (0..1). Also used by the editor to draw paths.
+    static void pathPosition (const PathShape& S, const PathPoint* path, int pathCount, int mode, double t, float out[3])
     {
         const float tau = juce::MathConstants<float>::twoPi;
         const float u = (float) t;
         float cx, cy, cz;
-        Spatial::toXYZ (P.az, P.el, P.dist, cx, cy, cz);
+        Spatial::toXYZ (S.az, S.el, S.dist, cx, cy, cz);
         switch (mode)
         {
             case PathOrbit:
-            {
-                const float a = P.az + 360.0f * u;
-                Spatial::toXYZ (a, P.el, P.dist, out[0], out[1], out[2]);
+                Spatial::toXYZ (S.az + 360.0f * u, S.el, S.dist, out[0], out[1], out[2]);
                 return;
-            }
             case PathPassBy:
             {
-                const float ar = P.az * 0.0174533f;
+                const float ar = S.az * 0.0174533f;
                 const float tx = std::cos (ar), ty = -std::sin (ar);   // perpendicular to the closest-point direction
-                const float s = (u * 2.0f - 1.0f) * P.pathSize;
+                const float s = (u * 2.0f - 1.0f) * S.size;
                 out[0] = cx + tx * s; out[1] = cy + ty * s; out[2] = cz;
                 return;
             }
             case PathFigure8:
             {
-                const float a = tau * u, S = P.pathSize * 0.5f;
-                const float ar = P.az * 0.0174533f;
-                const float lx = S * std::sin (a), ly = S * std::sin (a) * std::cos (a);
+                const float a = tau * u, H = S.size * 0.5f;
+                const float ar = S.az * 0.0174533f;
+                const float lx = H * std::sin (a), ly = H * std::sin (a) * std::cos (a);
                 out[0] = cx + lx * std::cos (ar) + ly * std::sin (ar);
                 out[1] = cy - lx * std::sin (ar) + ly * std::cos (ar);
                 out[2] = cz;
@@ -323,19 +257,18 @@ public:
             case PathRandomWalk:
             {
                 // seeded sum of sines with whole numbers of turns: smooth and it loops
-                const float S = P.pathSize * 0.5f;
-                const float ph = (float) P.seed * 1.618f;
-                out[0] = cx + S * (0.6f * std::sin (tau * u * 2 + ph) + 0.4f * std::sin (tau * u * 5 + ph * 2.1f));
-                out[1] = cy + S * (0.6f * std::sin (tau * u * 3 + ph * 0.7f) + 0.4f * std::cos (tau * u * 4 + ph * 1.3f));
-                out[2] = cz + S * 0.3f * std::sin (tau * u * 2 + ph * 3.1f);
+                const float H = S.size * 0.5f;
+                const float ph = (float) S.seed * 1.618f;
+                out[0] = cx + H * (0.6f * std::sin (tau * u * 2 + ph) + 0.4f * std::sin (tau * u * 5 + ph * 2.1f));
+                out[1] = cy + H * (0.6f * std::sin (tau * u * 3 + ph * 0.7f) + 0.4f * std::cos (tau * u * 4 + ph * 1.3f));
+                out[2] = cz + H * 0.3f * std::sin (tau * u * 2 + ph * 3.1f);
                 return;
             }
             case PathDrawn:
             {
                 const int c = pathCount;
                 if (c < 2) { out[0] = cx; out[1] = cy; out[2] = cz; return; }
-                // closed (loop) or open (ping-pong) Catmull-Rom through the points
-                const bool closed = P.loopDrawn;
+                const bool closed = S.loop;
                 float x = u;
                 if (! closed) x = x < 0.5f ? x * 2.0f : 2.0f - x * 2.0f;
                 const int segs = closed ? c : c - 1;
@@ -362,38 +295,277 @@ public:
         }
     }
 
-private:
-    void pathPoint (int mode, double t, float out[3]) const { pathPosition (P, path.data(), pathCount, mode, t, out); }
-
-    // Arc-length table so that every path moves at the set speed in m/s.
-    void updatePathTable()
+    // Where the formation puts slot j of n, relative to its centre (also used by the editor).
+    static void formationOffset (const Params& P, int j, int n, double timeSec, float out[3])
     {
-        const float key[] = { (float) P.pathMode, P.az, P.el, P.dist, P.pathSize, (float) P.seed, (float) pathVersion, P.loopDrawn ? 1.0f : 0.0f };
-        bool same = true;
-        for (int i = 0; i < 8; ++i) if (key[i] != pathKey[(size_t) i]) same = false;
-        if (same) return;
-        for (int i = 0; i < 8; ++i) pathKey[(size_t) i] = key[i];
-        float prev[3];
-        pathPoint (P.pathMode, 0.0, prev);
-        arc[0] = 0.0f;
-        for (int i = 1; i <= kArc; ++i)
+        const float tau = juce::MathConstants<float>::twoPi;
+        const float rot = (float) std::fmod (timeSec * P.formRotate, 1.0) * 360.0f;
+        const float r = juce::jmax (0.0f, P.formRadius);
+        n = juce::jmax (1, n);
+        float x = 0, y = 0, z = 0;
+        switch (P.formation)
         {
-            float q[3];
-            pathPoint (P.pathMode, (double) i / kArc, q);
-            arc[(size_t) i] = arc[(size_t) i - 1] + std::sqrt ((q[0] - prev[0]) * (q[0] - prev[0]) + (q[1] - prev[1]) * (q[1] - prev[1]) + (q[2] - prev[2]) * (q[2] - prev[2]));
-            prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2];
+            case FormLine:
+            {
+                const float s = n > 1 ? ((float) j / (float) (n - 1) - 0.5f) * 2.0f * r * P.formSpread : 0.0f;
+                float px = s, py = r;                          // a line in front, at the radius
+                const float a = rot * 0.0174533f;
+                x = px * std::cos (a) + py * std::sin (a);
+                y = -px * std::sin (a) + py * std::cos (a);
+                break;
+            }
+            case FormGrid:
+            {
+                const int k = juce::jmax (1, (int) std::ceil (std::sqrt ((float) n)));
+                const float cell = 2.0f * r * juce::jmax (0.1f, P.formSpread) / (float) juce::jmax (1, k - 1);
+                const float px = ((float) (j % k) - (float) (k - 1) * 0.5f) * cell;
+                const float py = ((float) (j / k) - (float) (k - 1) * 0.5f) * cell;
+                const float a = rot * 0.0174533f;
+                x = px * std::cos (a) + py * std::sin (a);
+                y = -px * std::sin (a) + py * std::cos (a);
+                break;
+            }
+            case FormRandom:
+            {
+                const float t = (float) timeSec * juce::jmax (0.01f, P.formRotate) * 4.0f;
+                const float p1 = hash01 (P.seed, j, 31) * tau, p2 = hash01 (P.seed, j, 32) * tau, p3 = hash01 (P.seed, j, 33) * tau;
+                const float f1 = 0.6f + 0.8f * hash01 (P.seed, j, 34), f2 = 0.5f + 0.9f * hash01 (P.seed, j, 35);
+                x = r * (0.7f * std::sin (t * f1 + p1) + 0.3f * std::sin (t * 2.3f * f2 + p2));
+                y = r * (0.7f * std::cos (t * f2 + p2) + 0.3f * std::cos (t * 1.7f * f1 + p3));
+                z = r * 0.3f * std::sin (t * (f1 + f2) * 0.5f + p3) * P.formSpread;
+                break;
+            }
+            default:   // circle
+            {
+                float a = rot;
+                if (P.formSpread >= 0.999f) a += 360.0f * (float) j / (float) n;
+                else if (n > 1) a += ((float) j / (float) (n - 1) - 0.5f) * 360.0f * P.formSpread;
+                Spatial::toXYZ (a, 0.0f, r, x, y, z);
+                break;
+            }
         }
-        pathLength = juce::jmax (0.01f, arc[kArc]);
+        // height: tilt the whole formation up or down as seen from its centre
+        const float h = P.formHeight * 0.0174533f;
+        const float hd = std::sqrt (x * x + y * y);
+        z += hd * std::tan (juce::jlimit (-1.4f, 1.4f, h));
+        if (P.formWobble > 0.0f)
+        {
+            const float t = (float) timeSec;
+            x += P.formWobble * r * 0.25f * std::sin (t * 0.9f + 5.0f * hash01 (P.seed, j, 41));
+            y += P.formWobble * r * 0.25f * std::sin (t * 0.7f + 5.0f * hash01 (P.seed, j, 42));
+            z += P.formWobble * r * 0.12f * std::sin (t * 0.5f + 5.0f * hash01 (P.seed, j, 43));
+        }
+        out[0] = x; out[1] = y; out[2] = z;
     }
 
-    double arcToParam (double s) const      // s = fraction of the length
+    static float hash01 (int a, int b, int c)
     {
-        const float target = (float) s * pathLength;
+        uint32_t h = (uint32_t) a * 0x9E3779B1u ^ ((uint32_t) b * 0x85EBCA77u) ^ ((uint32_t) c * 0xC2B2AE3Du);
+        h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+        return (float) (h & 0xFFFFFF) / 16777216.0f;
+    }
+
+    //--------------------------------------------------------------------------
+    // Display state (written by the audio thread, read by the editor)
+    std::atomic<float> viewX { 0 }, viewY { 0 }, viewZ { 0 };          // formation centre
+    std::atomic<float> viewAX { 0 }, viewAY { 3 }, viewAZ { 0 };     // swarm centre
+    std::array<std::array<std::atomic<float>, 3>, kMaxSources> viewSrc;
+    std::array<std::atomic<bool>, kMaxSources> viewSrcOn;
+    std::array<std::atomic<float>, kMaxSources> viewSrcPitch, viewSrcSpeed;
+    std::array<std::atomic<bool>, kMaxInputs> viewInputSeen;
+    std::array<std::array<std::atomic<float>, 3>, kMaxAgents> viewAgent;
+    std::array<std::atomic<bool>, kMaxAgents> viewAgentOn;
+    std::array<std::atomic<float>, Spatial::maxChannels> meters;
+    std::atomic<int>   viewOutChannels { 2 }, viewHostChannels { 2 }, viewHostInputs { 2 }, viewActiveAgents { 0 }, viewActiveSources { 0 };
+    std::atomic<bool>  viewMismatch { false };
+    std::atomic<int>   nanEvents { 0 };
+    std::atomic<float> viewLimiterDb { 0 };
+    std::atomic<double> viewTime { 0.0 };
+
+private:
+    static constexpr int kArc = 256;
+
+    struct PathState
+    {
+        std::array<float, kArc + 1> arc {};
+        std::array<float, 8> key { { -1, 0, 0, 0, 0, 0, 0, 0 } };
+        float length = 1.0f;
+        double u = 0.0;
+    };
+
+    struct Source
+    {
+        float pos[3] { 0, 3, 0 };
+        bool  init = false, snap = true, jumping = false, snapPending = false;
+        float jumpFade = 1.0f;
+        float sAz = 0, sEl = 0, sDist = 3;
+        float d0 = 0, d1 = 0, g0 = 0, g1 = 0, a0 = 1, a1 = 1;
+        float lp[2] {}, nf[2] {};
+        float nfAmount = 0;
+        int   ch0 = -1, ch1 = -1;
+        bool  stereo = false, enabled = false;
+        std::array<std::array<float, Spatial::maxBuses>, 2> G {}, GPrev {};
+        PathState path;
+    };
+
+    struct Agent
+    {
+        float pos[3] {}, vel[3] {};
+        float level = 1, pitch = 1, timeOffset = 0;   // pitch ratio, offset in samples
+        int   channel = kMixChannel, hint = -1;
+        bool  active = false;
+        float fade = 0, fadeTarget = 0;
+        float angle = 0;                              // stadium: angle around the bowl (radians)
+        // per control step: previous and current targets (interpolated per sample)
+        float d0 = 0, d1 = 0, g0 = 0, g1 = 0, a0 = 1, a1 = 1;
+        Spatial::SparseGains s0, s1;
+        float lp = 0;
+        float sawPhase = 0;
+        // events (density / grains)
+        int   evLeft = 0, evLen = 1, evIndex = 0;
+        bool  evOn = true;
+        float grainStart = 0;
+        int   evPos = 0;
+    };
+
+    struct MassGrain { float start = 0, len = 1, pos = 1, rate = 1; int ch = kMixChannel; };
+    struct MassStream
+    {
+        std::array<MassGrain, kMassGrains> g;
+        Spatial::SparseGains s0, s1;
+        int hint = -1;
+        float g0 = 0, g1 = 0, lpA = 0.5f, lp = 0, angle = 0;
+    };
+
+    //==========================================================================
+    void resetState (bool withFadeIn)
+    {
+        for (auto& h : hist) std::fill (h.begin(), h.end(), 0.0f);
+        std::fill (roomLine.begin(), roomLine.end(), 0.0f);
+        std::fill (preLine.begin(), preLine.end(), 0.0f);
+        for (auto& l : revLine) std::fill (l.begin(), l.end(), 0.0f);
+        for (auto& c : chanDelay) std::fill (c.begin(), c.end(), 0.0f);
+        for (auto& b : binLine) b.fill (0.0f);
+        for (auto& l : limLine) l.fill (0.0f);
+        revLp.fill (0.0f);
+        binLp.fill ({});
+        dcX.fill (0.0f); dcY.fill (0.0f);
+        lfeZ1 = lfeZ2 = 0.0f;
+        reflLp.fill (0.0f);
+        limPeak.fill (0.0f);
+        limGain = 1.0f;
+        for (auto& a : agent) a = Agent();
+        for (auto& s : source) s = Source();
+        for (auto& m : mass) m = MassStream();
+        inputSeen.fill (false);
+        agentsSeeded = -1;
+        ctrlPos = 0;
+        histW = roomW = preW = revW = binW = limW = chanW = 0;
+        globalFade = withFadeIn && P.fadeIn ? 0.0f : 1.0f;
+        if (! withFadeIn) globalFade = 1.0f;
+        fadeInPending = withFadeIn;
+        group = PathState();
+        groupInit = false;
+        freeTime = 0.0;
+        tick = 0;
+        swarmInit = false; reflInit = false; revActive = false;
+        revDelay.fill (0.0f);
+        nfCoef = onePole (200.0f);
+        jumpStep = 1.0f / (0.01f * (float) sr);
+        gAz = P.az; gEl = P.el; gDist = P.dist;
+        rng = 0x12345678u;
+        stadiumKey.fill (-1.0f);
+        massActive = massFading = false;
+        feed.fill (kMixChannel); feedCount = 1;
+    }
+
+    // Static matrices that depend on the layout only.
+    void setupLayout()
+    {
+        const auto& L = *layout;
+        const int B = L.buses;
+        for (int i = 0; i < kRevLines; ++i)
+        {
+            float g[Spatial::maxBuses] {};
+            L.gains (revDirs[(size_t) i].az + 11.0f, revDirs[(size_t) i].el, 0.7f, g);
+            for (int b = 0; b < Spatial::maxBuses; ++b) revGain[(size_t) i][(size_t) b] = b < B ? g[b] : 0.0f;
+        }
+        if (L.kind == Spatial::Kind::ambisonics)
+            for (int i = 0; i < kBedPoints; ++i)
+            {
+                float g[Spatial::maxBuses] {};
+                L.gains (bedLayout[(size_t) i].az, bedLayout[(size_t) i].el, 1.0f, g);
+                for (int b = 0; b < Spatial::maxBuses; ++b) bedGain[(size_t) i][(size_t) b] = b < B ? g[b] : 0.0f;
+            }
+        if (L.kind == Spatial::Kind::binaural)
+            for (int v = 0; v < (int) L.speakers.size() && v < 64; ++v)
+            {
+                const float az = L.speakers[(size_t) v].az, el = L.speakers[(size_t) v].el;
+                const float lat = std::sin (az * 0.0174533f) * std::cos (el * 0.0174533f);     // + = right
+                const float theta = std::asin (juce::jlimit (-1.0f, 1.0f, std::abs (lat)));
+                const float itd = 0.0875f / kSoundSpeed * (theta + std::sin (theta)) * (float) sr;  // samples
+                const float back = juce::jmax (0.0f, -std::cos (az * 0.0174533f)) * std::cos (el * 0.0174533f);
+                for (int e = 0; e < 2; ++e)
+                {
+                    const float side = e == 0 ? -lat : lat;          // >0: the source is on this ear's side
+                    auto& m = bin[(size_t) v][(size_t) e];
+                    m.delay = side < 0.0f ? itd : 0.0f;
+                    m.shadow = juce::Decibels::decibelsToGain (side < 0 ? -14.0f * -side : 2.5f * side);
+                    m.lowGain = juce::Decibels::decibelsToGain (side < 0 ? -2.0f * -side : 1.0f * side);
+                    m.pinna = juce::Decibels::decibelsToGain (3.0f * std::sin (el * 0.0174533f) - 4.0f * back);
+                }
+            }
+        for (auto& s : source) { for (auto& g : s.G) g.fill (0.0f); s.GPrev = s.G; s.g0 = s.g1 = 0.0f; }
+        for (auto& g : reflG) g.fill (0.0f);
+        reflGPrev = reflG;
+        for (auto& a : agent) { a.s0.n = a.s1.n = 0; a.hint = -1; }
+        for (auto& m : mass) { m.s0.n = m.s1.n = 0; m.hint = -1; }
+        for (auto& c : chanDelay) std::fill (c.begin(), c.end(), 0.0f);
+        for (auto& b : binLine) b.fill (0.0f);
+    }
+
+    //==========================================================================
+    // Paths
+    void advancePath (PathState& ps, const PathShape& S, int mode, float speed, const Transport& tr,
+                      double offsetSec, float dt, int salt, float out[3])
+    {
+        const float key[] = { (float) mode, S.az, S.el, S.dist, S.size, (float) S.seed, (float) pathVersion, S.loop ? 1.0f : 0.0f };
+        bool same = true;
+        for (int i = 0; i < 8; ++i) if (key[i] != ps.key[(size_t) i]) same = false;
+        if (! same)
+        {
+            for (int i = 0; i < 8; ++i) ps.key[(size_t) i] = key[i];
+            float prev[3];
+            pathPosition (S, path.data(), pathCount, mode, 0.0, prev);
+            ps.arc[0] = 0.0f;
+            for (int i = 1; i <= kArc; ++i)
+            {
+                float q[3];
+                pathPosition (S, path.data(), pathCount, mode, (double) i / kArc, q);
+                ps.arc[(size_t) i] = ps.arc[(size_t) i - 1] + std::sqrt ((q[0] - prev[0]) * (q[0] - prev[0]) + (q[1] - prev[1]) * (q[1] - prev[1]) + (q[2] - prev[2]) * (q[2] - prev[2]));
+                prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2];
+            }
+            ps.length = juce::jmax (0.01f, ps.arc[kArc]);
+        }
+        double s;
+        if (P.sync && tr.playing && tr.hasPpq)
+        {
+            const double beats = syncBars (P.syncIndex) * 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
+            s = std::fmod ((tr.ppq + offsetSec * tr.bpm / 60.0) / beats + 0.137 * salt, 1.0);
+        }
+        else if (tr.playing && tr.hasTime)
+            s = std::fmod ((tr.timeSec + offsetSec) * speed / ps.length + 0.137 * salt, 1.0);
+        else
+            s = std::fmod (ps.u + speed * dt / ps.length, 1.0);
+        if (s < 0.0) s += 1.0;
+        ps.u = s;
+        // arc length -> curve parameter, so the path is travelled at constant speed
+        const float target = (float) (P.reverse ? 1.0 - s : s) * ps.length;
         int lo = 0, hi = kArc;
-        while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (arc[(size_t) mid] < target) lo = mid; else hi = mid; }
-        const float seg = arc[(size_t) hi] - arc[(size_t) lo];
-        const float f = seg > 1e-6f ? (target - arc[(size_t) lo]) / seg : 0.0f;
-        return ((double) lo + f) / kArc;
+        while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (ps.arc[(size_t) mid] < target) lo = mid; else hi = mid; }
+        const float seg = ps.arc[(size_t) hi] - ps.arc[(size_t) lo];
+        const float f = seg > 1e-6f ? (target - ps.arc[(size_t) lo]) / seg : 0.0f;
+        pathPosition (S, path.data(), pathCount, mode, ((double) lo + f) / kArc, out);
     }
 
     //==========================================================================
@@ -401,121 +573,184 @@ private:
     {
         const float dt = (float) kCtrl / (float) sr;
         ++tick;
-
-        // drawn path from the message thread
         {
             const juce::SpinLock::ScopedTryLockType sl (pathLock);
-            if (sl.isLocked() && pathInVersion != pathVersion)
-            {
-                path = pathIn; pathCount = pathInCount; pathVersion = pathInVersion;
-            }
+            if (sl.isLocked() && pathInVersion != pathVersion) { path = pathIn; pathCount = pathInCount; pathVersion = pathInVersion; }
         }
+        // the clock the formation, the crowd swell and the wave follow: song time while playing
+        if (tr.playing && tr.hasTime) clockSec = tr.timeSec + offsetSec;
+        else clockSec = freeTime + dt;
+        freeTime = clockSec;
+        viewTime.store (clockSec);
 
-        // ---- lead position ------------------------------------------------
-        float target[3];
-        if (P.pathMode == PathFree)
+        const float smoothA = 1.0f - std::exp (-dt / juce::jmax (0.001f, P.smoothingMs * 0.001f));
+
+        // ---- formation centre ------------------------------------------------
+        float centre[3] = { 0, 0, 0 };
+        if (! P.formAroundYou)
         {
-            // smooth azimuth (shortest way), elevation and distance separately
-            const float a = 1.0f - std::exp (-dt / juce::jmax (0.001f, P.smoothingMs * 0.001f));
-            if (! leadInit) { sAz = P.az; sEl = P.el; sDist = P.dist; }
-            float dAz = P.az - sAz;
-            dAz -= 360.0f * std::round (dAz / 360.0f);
-            sAz += dAz * a; sEl += (P.el - sEl) * a; sDist += (P.dist - sDist) * a;
-            Spatial::toXYZ (sAz, sEl, sDist, target[0], target[1], target[2]);
-        }
-        else
-        {
-            updatePathTable();
-            double s;
-            if (P.sync && tr.playing && tr.hasPpq)
+            if (P.pathMode == PathFree)
             {
-                const double beats = syncBars (P.syncIndex) * 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
-                s = std::fmod ((tr.ppq + offsetSec * tr.bpm / 60.0) / beats, 1.0);
+                if (! groupInit) { gAz = P.az; gEl = P.el; gDist = P.dist; }
+                float dAz = P.az - gAz;
+                dAz -= 360.0f * std::round (dAz / 360.0f);
+                gAz += dAz * smoothA; gEl += (P.el - gEl) * smoothA; gDist += (P.dist - gDist) * smoothA;
+                Spatial::toXYZ (gAz, gEl, gDist, centre[0], centre[1], centre[2]);
             }
-            else if (tr.playing && tr.hasTime)
-                s = std::fmod ((tr.timeSec + offsetSec) * P.speed / pathLength, 1.0);
             else
-                s = std::fmod (pathU + P.speed * dt / pathLength, 1.0);
-            if (s < 0.0) s += 1.0;
-            pathU = s;
-            const double u = arcToParam (P.reverse ? 1.0 - s : s);
-            pathPoint (P.pathMode, u, target);
-            // light smoothing so parameter moves do not jump
-            const float a = 1.0f - std::exp (-dt / juce::jmax (0.002f, P.smoothingMs * 0.0002f));
-            if (leadInit) for (int k = 0; k < 3; ++k) target[k] = lead[k] + (target[k] - lead[k]) * a;
-            sAz = P.az; sEl = P.el; sDist = P.dist;
+            {
+                const PathShape S { P.az, P.el, P.dist, P.pathSize, P.seed, P.loopDrawn };
+                advancePath (group, S, P.pathMode, P.speed, tr, offsetSec, dt, 0, centre);
+            }
+            groupInit = true;
         }
-        // keep out of the head
+        viewX.store (centre[0]); viewY.store (centre[1]); viewZ.store (centre[2]);
+
+        // ---- which sources play, and the formation slots ---------------------
+        bool anySolo = false;
+        for (auto& sp : P.src) if (sp.solo && sp.input > 0) anySolo = true;
+        int slotOf[kMaxSources];
+        int slots = 0;
+        int active = 0;
+        for (int i = 0; i < kMaxSources; ++i)
         {
-            float az, el, d;
-            Spatial::toDirection (target[0], target[1], target[2], az, el, d);
-            if (d < kMinDist) Spatial::toXYZ (az, el, kMinDist, target[0], target[1], target[2]);
+            auto& s = source[(size_t) i];
+            const auto& sp = P.src[(size_t) i];
+            decodeInput (sp.input, s.ch0, s.ch1);
+            s.stereo = s.ch0 >= 0 && s.ch1 != s.ch0;
+            const bool seen = s.ch0 >= 0 && (inputSeen[(size_t) s.ch0] || inputSeen[(size_t) s.ch1]);
+            s.enabled = s.ch0 >= 0 && seen && ! sp.mute && (! anySolo || sp.solo);
+            slotOf[i] = -1;
+            if (s.enabled && sp.follow && P.formation != FormOff) slotOf[i] = slots++;
+            if (s.enabled) ++active;
         }
+        viewActiveSources.store (active);
+
+        const bool hear = P.leadOn || ! P.swarmOn;
+        float refSum[3] = { 0, 0, 0 };
+        int refN = 0;
+        for (int i = 0; i < kMaxSources; ++i)
+        {
+            auto& s = source[(size_t) i];
+            const auto& sp = P.src[(size_t) i];
+            float target[3];
+            if (slotOf[i] >= 0)
+            {
+                float off[3];
+                formationOffset (P, slotOf[i], slots, clockSec, off);
+                if (sp.offset != 0.0f)
+                {
+                    // the source's own offset turns its slot around the centre (clockwise)
+                    const float a = sp.offset * 0.0174533f;
+                    const float x = off[0] * std::cos (a) + off[1] * std::sin (a), y = -off[0] * std::sin (a) + off[1] * std::cos (a);
+                    off[0] = x; off[1] = y;
+                }
+                for (int k = 0; k < 3; ++k) target[k] = centre[k] + off[k];
+                if (s.init) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 2.0f);
+            }
+            else if (sp.pathMode == PathFree)
+            {
+                if (! s.init) { s.sAz = sp.az; s.sEl = sp.el; s.sDist = sp.dist; }
+                float dAz = sp.az - s.sAz;
+                dAz -= 360.0f * std::round (dAz / 360.0f);
+                s.sAz += dAz * smoothA; s.sEl += (sp.el - s.sEl) * smoothA; s.sDist += (sp.dist - s.sDist) * smoothA;
+                Spatial::toXYZ (s.sAz, s.sEl, s.sDist, target[0], target[1], target[2]);
+            }
+            else
+            {
+                const PathShape S { sp.az, sp.el, sp.dist, P.pathSize, P.seed + i * 17, P.loopDrawn };
+                advancePath (s.path, S, sp.pathMode, sp.speed, tr, offsetSec, dt, i, target);
+                if (s.init) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 5.0f);
+            }
+            {
+                float az, el, d;
+                Spatial::toDirection (target[0], target[1], target[2], az, el, d);
+                if (d < kMinDist) Spatial::toXYZ (az, el, kMinDist, target[0], target[1], target[2]);
+            }
+            controlSource (i, target, dt, hear);
+            if (s.enabled && hear) { for (int k = 0; k < 3; ++k) refSum[k] += s.pos[k]; ++refN; }
+        }
+        if (refN > 0) for (int k = 0; k < 3; ++k) roomRef[k] = refSum[k] / (float) refN;
+        else for (int k = 0; k < 3; ++k) roomRef[k] = centre[k];
+
+        // ---- swarm centre: the formation centre ----------------------------
+        if (! swarmInit) { for (int k = 0; k < 3; ++k) attr[k] = prevAttr[k] = centre[k]; swarmInit = true; }
+        for (int k = 0; k < 3; ++k) attr[k] = centre[k];
+        if (P.swarmOn && P.swarmLayout == LayoutFlock && P.formAroundYou)
+        {
+            // around you: the flock circles a point in front, at its own spread
+            attr[1] += P.spread * 0.8f;
+        }
+        viewAX.store (attr[0]); viewAY.store (attr[1]); viewAZ.store (attr[2]);
+        if (P.swarmOn && P.swarmLayout == LayoutStadium) { roomRef[0] = 0; roomRef[1] = stadiumRy * 0.7f; roomRef[2] = 3; }
+
+        controlRoom();
+        controlSwarm (dt);
+        controlMass();
+        for (int k = 0; k < 3; ++k) prevAttr[k] = attr[k];
+    }
+
+    void controlSource (int i, const float target[3], float dt, bool hear)
+    {
+        auto& s = source[(size_t) i];
+        const auto& sp = P.src[(size_t) i];
         float vel = 0.0f;
-        if (leadInit && ! leadJumping && ! leadSnapPending)
+        if (s.init && ! s.jumping && ! s.snapPending)
         {
-            const float dx = target[0] - lead[0], dy = target[1] - lead[1], dz = target[2] - lead[2];
+            const float dx = target[0] - s.pos[0], dy = target[1] - s.pos[1], dz = target[2] - s.pos[2];
             vel = std::sqrt (dx * dx + dy * dy + dz * dz) / dt;
             // a teleport (transport jump, path change): fade out, move, fade in, no Doppler sweep
-            if (vel > 200.0f) { leadJumping = true; vel = 0.0f; }
+            if (vel > 200.0f) { s.jumping = true; vel = 0.0f; }
         }
-        if (! leadJumping)          // while fading out, the lead stays where it was
+        if (! s.jumping)
         {
-            if (! leadInit || leadSnapPending) leadSnap = true;
-            leadSnapPending = false;
-            for (int k = 0; k < 3; ++k) lead[k] = target[k];
-            leadInit = true;
+            if (! s.init || s.snapPending) s.snap = true;
+            s.snapPending = false;
+            for (int k = 0; k < 3; ++k) s.pos[k] = target[k];
+            s.init = true;
         }
         float az, el, dist;
-        Spatial::toDirection (lead[0], lead[1], lead[2], az, el, dist);
+        Spatial::toDirection (s.pos[0], s.pos[1], s.pos[2], az, el, dist);
         dist = juce::jmax (kMinDist, dist);
 
-        // ---- lead audio targets ------------------------------------------
         const float dop = (P.doppler ? P.dopplerAmount : 0.0f) * dist / kSoundSpeed * (float) sr;
-        leadD0 = leadSnap ? dop : leadD1;
-        leadD1 = slewDelay (leadD0, dop);
+        s.d0 = s.snap ? dop : s.d1;
+        s.d1 = slewDelay (s.d0, dop);
         const float distGain = std::pow (1.0f / juce::jmax (1.0f, dist), P.distLaw);
         const float occGain = juce::Decibels::decibelsToGain (-12.0f * P.occlusion);
-        leadGain0 = leadSnap ? 0.0f : leadGain1;
-        leadGain1 = (P.leadOn || ! P.swarmOn ? 1.0f : 0.0f) * distGain * occGain * juce::Decibels::decibelsToGain (P.leadDb);
+        s.g0 = s.snap ? 0.0f : s.g1;
+        const float on = (s.enabled && hear) ? 1.0f : 0.0f;
+        s.g1 = on * distGain * occGain * juce::Decibels::decibelsToGain (P.leadDb + sp.levelDb) * (s.stereo ? 0.8f : 1.0f);
         float fc = 20000.0f;
         if (P.airAbs) fc = 20000.0f / (1.0f + dist / 25.0f);
         fc = juce::jmin (fc, 20000.0f * std::pow (0.025f, P.occlusion));
-        leadA0 = leadSnap ? onePole (fc) : leadA1;
-        leadA1 = onePole (fc);
-        nfAmount = (juce::Decibels::decibelsToGain (9.0f * P.nearField) - 1.0f) * juce::jlimit (0.0f, 1.0f, 1.0f - (dist - kMinDist) / 0.7f);
-        if (leadSnap) { leadLp[0] = leadLp[1] = leadNf[0] = leadNf[1] = 0.0f; }
-        leadSnap = false;
+        s.a0 = s.snap ? onePole (fc) : s.a1;
+        s.a1 = onePole (fc);
+        s.nfAmount = (juce::Decibels::decibelsToGain (9.0f * P.nearField) - 1.0f) * juce::jlimit (0.0f, 1.0f, 1.0f - (dist - kMinDist) / 0.7f);
+        if (s.snap) { s.lp[0] = s.lp[1] = s.nf[0] = s.nf[1] = 0.0f; }
+        s.snap = false;
 
         const float fEff = P.focus * juce::jlimit (0.0f, 1.0f, (dist - kMinDist) / 0.9f + 0.15f);
-        const bool snapGains = leadGain0 <= 0.0f;
-        leadGPrev = leadG;
-        if (layout != nullptr)
+        const bool fromSilence = s.g0 <= 0.0f;
+        s.GPrev = s.G;
+        if (layout != nullptr && (s.g1 > 0.0f || s.g0 > 0.0f))
         {
-            if (inputStereo)
+            if (s.stereo)
             {
-                leadGains (az - P.width * 0.5f, el, fEff, 0.0f, leadG[0].data());
-                leadGains (az + P.width * 0.5f, el, fEff, 0.0f, leadG[1].data());
+                spreadGains (az - sp.width * 0.5f, el, fEff, 0.0f, s.G[0].data());
+                spreadGains (az + sp.width * 0.5f, el, fEff, 0.0f, s.G[1].data());
             }
             else
             {
-                leadGains (az, el, fEff, P.width, leadG[0].data());
-                leadG[1] = leadG[0];
+                spreadGains (az, el, fEff, sp.width, s.G[0].data());
+                s.G[1] = s.G[0];
             }
-            if (snapGains) leadGPrev = leadG;    // coming from silence: no pan sweep
+            if (fromSilence) s.GPrev = s.G;    // coming from silence: no pan sweep
         }
-
-        // view
-        viewX.store (lead[0]); viewY.store (lead[1]); viewZ.store (lead[2]);
-        viewSpeed.store (vel);
-        viewPitch.store (1.0f - (leadD1 - leadD0) / (float) kCtrl);
-
-        // ---- room ---------------------------------------------------------
-        controlRoom();
-
-        // ---- swarm --------------------------------------------------------
-        controlSwarm (dt);
-        prevAttr[0] = attr[0]; prevAttr[1] = attr[1]; prevAttr[2] = attr[2];
+        viewSrc[(size_t) i][0].store (s.pos[0]); viewSrc[(size_t) i][1].store (s.pos[1]); viewSrc[(size_t) i][2].store (s.pos[2]);
+        viewSrcOn[(size_t) i].store (s.enabled);
+        viewSrcSpeed[(size_t) i].store (vel);
+        viewSrcPitch[(size_t) i].store (1.0f - (s.d1 - s.d0) / (float) kCtrl);
     }
 
     float onePole (float fc) const { return 1.0f - std::exp (-juce::MathConstants<float>::twoPi * juce::jmin (fc, 0.45f * (float) sr) / (float) sr); }
@@ -527,7 +762,7 @@ private:
         return juce::jlimit (from - maxDown, from + maxUp, to);
     }
 
-    void leadGains (float az, float el, float focus, float width, float* g)
+    void spreadGains (float az, float el, float focus, float width, float* g)
     {
         const auto& L = *layout;
         const int B = L.buses;
@@ -547,12 +782,13 @@ private:
     //--------------------------------------------------------------------------
     void controlRoom()
     {
-        // shoe-box room around the listener (ears 1.6 m above the floor)
-        const float W = P.roomSize, D = P.roomSize * 1.25f, H = juce::jlimit (2.5f, 20.0f, P.roomSize * 0.4f);
+        const bool stadium = P.swarmOn && P.swarmLayout == LayoutStadium;
+        // shoe-box room around the listener (ears 1.6 m above the floor); a stadium is a big open box
+        const float size = stadium ? juce::jmax (P.roomSize, P.stadiumSize * 0.9f) : P.roomSize;
+        const float W = size, D = size * 1.25f, H = juce::jlimit (2.5f, 20.0f, size * 0.4f);
         const float floorZ = -1.6f, ceilZ = H - 1.6f;
-        const float* ref = (P.swarmOn && ! P.leadOn) ? attr : lead;
-        float s[3] = { juce::jlimit (-W * 0.47f, W * 0.47f, ref[0]), juce::jlimit (-D * 0.47f, D * 0.47f, ref[1]),
-                       juce::jlimit (floorZ + 0.1f, ceilZ - 0.1f, ref[2]) };
+        float s[3] = { juce::jlimit (-W * 0.47f, W * 0.47f, roomRef[0]), juce::jlimit (-D * 0.47f, D * 0.47f, roomRef[1]),
+                       juce::jlimit (floorZ + 0.1f, ceilZ - 0.1f, roomRef[2]) };
         const float direct = juce::jmax (kMinDist, std::sqrt (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]));
         const float img[6][3] = { { W - s[0], s[1], s[2] }, { -W - s[0], s[1], s[2] },
                                   { s[0], D - s[1], s[2] }, { s[0], -D - s[1], s[2] },
@@ -564,18 +800,17 @@ private:
             float az, el, d;
             Spatial::toDirection (img[r][0], img[r][1], img[r][2], az, el, d);
             reflD0[(size_t) r] = reflD1[(size_t) r];
-            const float target = (juce::jmax (0.0f, d - direct) / kSoundSpeed + 0.0005f) * (float) sr;
+            const float target = juce::jmin ((float) roomLen - 8.0f, (juce::jmax (0.0f, d - direct) / kSoundSpeed + 0.0005f) * (float) sr);
             reflD1[(size_t) r] = reflInit ? slewDelay (reflD0[(size_t) r], target) : target;
             if (! reflInit) reflD0[(size_t) r] = target;
             reflAmp0[(size_t) r] = reflAmp1[(size_t) r];
-            reflAmp1[(size_t) r] = lvl * absorb * std::pow (direct / d, juce::jmax (0.5f, P.distLaw));
+            reflAmp1[(size_t) r] = (stadium && r == 5) ? 0.0f : lvl * absorb * std::pow (direct / d, juce::jmax (0.5f, P.distLaw) * (stadium ? 0.5f : 1.0f));
             reflGPrev[(size_t) r] = reflG[(size_t) r];
             if (layout != nullptr) layout->gains (az, el, 0.85f, reflG[(size_t) r].data());
         }
         reflInit = true;
         reflA = onePole (9000.0f - 7000.0f * P.roomDamp);
 
-        // reverb: delays follow the room size (smoothly), decay sets the feedback
         static const float baseMs[kRevLines] = { 29.7f, 37.1f, 41.1f, 43.7f, 47.9f, 53.3f, 59.1f, 61.7f,
                                                  67.3f, 71.9f, 73.1f, 79.7f, 83.9f, 89.1f, 97.3f, 101.9f };
         const float scale = juce::jlimit (0.15f, 4.0f, P.roomSize / 15.0f);
@@ -592,26 +827,73 @@ private:
     }
 
     //--------------------------------------------------------------------------
-    static float hash01 (int a, int b, int c)
+    // Swarm
+    void updateFeeds()
     {
-        uint32_t h = (uint32_t) a * 0x9E3779B1u ^ ((uint32_t) b * 0x85EBCA77u) ^ ((uint32_t) c * 0xC2B2AE3Du);
-        h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
-        return (float) (h & 0xFFFFFF) / 16777216.0f;
+        // agents copy the sources in turn (a stereo source gives its left and right in turn)
+        feedCount = 0;
+        for (int i = 0; i < kMaxSources; ++i)
+        {
+            const auto& s = source[(size_t) i];
+            if (! s.enabled) continue;
+            feed[(size_t) feedCount++] = s.ch0;
+            if (s.stereo) feed[(size_t) feedCount++] = s.ch1;
+        }
+        if (feedCount == 0) { feed[0] = kMixChannel; feedCount = 1; }
+    }
+
+    // Stadium geometry: tiers of an oval bowl, the listener on the pitch or in the first tier.
+    void stadiumPoint (int k, int salt, float out[3], float& angle) const
+    {
+        const float S = juce::jlimit (40.0f, 400.0f, P.stadiumSize);
+        const int tiers = juce::jlimit (1, 4, P.tiers);
+        const float fx = S * 0.32f, fy = S * 0.21f, step = S * 0.07f;
+        // tiers further out hold more people
+        float wsum = 0.0f;
+        for (int t = 0; t < tiers; ++t) wsum += (fx + fy + 2.0f * step * (float) t);
+        float pick = hash01 (P.seed + salt, k, 51) * wsum;
+        int tier = 0;
+        for (int t = 0; t < tiers; ++t)
+        {
+            const float w = fx + fy + 2.0f * step * (float) t;
+            if (pick < w) { tier = t; break; }
+            pick -= w;
+            tier = t;
+        }
+        angle = juce::MathConstants<float>::twoPi * hash01 (P.seed + salt, k, 52);
+        const float jit = (hash01 (P.seed + salt, k, 53) - 0.5f) * step * 0.8f;
+        const float rx = fx + 6.0f + step * (float) tier + jit, ry = fy + 6.0f + step * (float) tier + jit;
+        out[0] = rx * std::cos (angle);
+        out[1] = ry * std::sin (angle);
+        out[2] = 1.0f + S * 0.045f * (float) tier + (hash01 (P.seed + salt, k, 54) - 0.5f) * 1.5f - 1.6f;
+        if (P.listenerPos == 1)
+        {
+            // in the stands: on the near side, first tier
+            out[1] += fy + 6.0f;
+            out[2] -= 1.0f;
+        }
     }
 
     void seedAgent (int k)
     {
         auto& a = agent[(size_t) k];
         const int sd = P.seed;
-        // a point in a ball around the swarm centre, flattened by Height
-        float r = P.spread * std::cbrt (hash01 (sd, k, 1));
-        float th = juce::MathConstants<float>::twoPi * hash01 (sd, k, 2), ph = std::acos (2.0f * hash01 (sd, k, 3) - 1.0f);
-        a.pos[0] = attr[0] + r * std::sin (ph) * std::cos (th);
-        a.pos[1] = attr[1] + r * std::sin (ph) * std::sin (th);
-        a.pos[2] = attr[2] + r * std::cos (ph) * juce::jmax (0.05f, P.height);
-        const float vth = juce::MathConstants<float>::twoPi * hash01 (sd, k, 4);
-        a.vel[0] = std::cos (vth) * P.swarmSpeed; a.vel[1] = std::sin (vth) * P.swarmSpeed; a.vel[2] = 0.0f;
-        a.channel = k & 1;
+        if (P.swarmLayout == LayoutStadium)
+        {
+            stadiumPoint (k, 0, a.pos, a.angle);
+            a.vel[0] = a.vel[1] = a.vel[2] = 0.0f;
+        }
+        else
+        {
+            // a point in a ball around the swarm centre, flattened by Height
+            float r = P.spread * std::cbrt (hash01 (sd, k, 1));
+            float th = juce::MathConstants<float>::twoPi * hash01 (sd, k, 2), ph = std::acos (2.0f * hash01 (sd, k, 3) - 1.0f);
+            a.pos[0] = attr[0] + r * std::sin (ph) * std::cos (th);
+            a.pos[1] = attr[1] + r * std::sin (ph) * std::sin (th);
+            a.pos[2] = attr[2] + r * std::cos (ph) * juce::jmax (0.05f, P.height);
+            const float vth = juce::MathConstants<float>::twoPi * hash01 (sd, k, 4);
+            a.vel[0] = std::cos (vth) * P.swarmSpeed; a.vel[1] = std::sin (vth) * P.swarmSpeed; a.vel[2] = 0.0f;
+        }
         a.hint = -1;
         a.lp = 0.0f; a.sawPhase = hash01 (sd, k, 5);
         a.evLeft = 0; a.evIndex = 0; a.evPos = 0;
@@ -623,20 +905,51 @@ private:
     {
         auto& a = agent[(size_t) k];
         const int sd = P.seed;
-        a.pitch = std::pow (2.0f, (hash01 (sd, k, 6) * 2.0f - 1.0f) * P.pitchJitter / 1200.0f);
-        a.timeOffset = hash01 (sd, k, 7) * P.timeSpreadMs * 0.001f * (float) sr;
+        // chant: some agents sing together (little detune, little delay)
+        const bool together = hash01 (sd, k, 61) < P.chant;
+        a.pitch = std::pow (2.0f, (hash01 (sd, k, 6) * 2.0f - 1.0f) * P.pitchJitter * (together ? 0.15f : 1.0f) / 1200.0f);
+        a.timeOffset = hash01 (sd, k, 7) * P.timeSpreadMs * (together ? 0.03f : 1.0f) * 0.001f * (float) sr;
         a.level = juce::Decibels::decibelsToGain (-P.levelSpreadDb * hash01 (sd, k, 8));
+        a.channel = feed[(size_t) (k % feedCount)];
+    }
+
+    // crowd excitement: slow swells, and a wave running round the stadium
+    float swellGain() const
+    {
+        if (P.swell <= 0.0f) return 1.0f;
+        const float T = juce::jmax (1.0f, P.swellSec);
+        const float t = (float) clockSec;
+        const float n = 0.6f * std::sin (juce::MathConstants<float>::twoPi * t / T + 1.3f)
+                      + 0.4f * std::sin (juce::MathConstants<float>::twoPi * t / (T * 0.37f) + 4.1f);
+        return juce::jmax (0.15f, 1.0f + P.swell * 0.8f * n);
+    }
+
+    float waveGain (float angle) const
+    {
+        if (P.wave <= 0.0f) return 1.0f;
+        const float w = std::fmod ((float) clockSec / 8.0f, 1.0f) * juce::MathConstants<float>::twoPi;
+        float d = angle - w;
+        d -= juce::MathConstants<float>::twoPi * std::round (d / juce::MathConstants<float>::twoPi);
+        return 1.0f + 2.5f * P.wave * std::exp (-(d * d) / (0.35f * 0.35f));
     }
 
     void controlSwarm (float dt)
     {
-        // the swarm centre follows the lead's path
-        if (! swarmInit) { attr[0] = lead[0]; attr[1] = lead[1]; attr[2] = lead[2]; prevAttr[0] = attr[0]; prevAttr[1] = attr[1]; prevAttr[2] = attr[2]; swarmInit = true; }
-        attr[0] = lead[0]; attr[1] = lead[1]; attr[2] = lead[2];
-        viewAX.store (attr[0]); viewAY.store (attr[1]); viewAZ.store (attr[2]);
-
+        updateFeeds();
+        const bool stadium = P.swarmLayout == LayoutStadium;
         const int want = P.swarmOn ? juce::jlimit (0, kMaxAgents, juce::jmin (P.agents, P.agentLimit)) : 0;
-        if (agentsSeeded != P.seed) { for (int k = 0; k < kMaxAgents; ++k) seedAgent (k); agentsSeeded = P.seed; }
+        const float skey[] = { (float) P.seed, stadium ? 1.0f : 0.0f, P.stadiumSize, (float) P.tiers, (float) P.listenerPos };
+        bool reseed = agentsSeeded != P.seed;
+        for (int i = 0; i < 5; ++i) if (skey[i] != stadiumKey[(size_t) i]) reseed = true;
+        if (reseed)
+        {
+            for (int i = 0; i < 5; ++i) stadiumKey[(size_t) i] = skey[i];
+            for (int k = 0; k < kMaxAgents; ++k) seedAgent (k);
+            agentsSeeded = P.seed;
+            const float S = juce::jlimit (40.0f, 400.0f, P.stadiumSize);
+            stadiumRy = S * 0.21f + 6.0f;
+            stadiumNear = P.listenerPos == 1 ? 3.0f : S * 0.21f + 6.0f;
+        }
 
         int active = 0;
         const float speed = juce::jmax (0.0f, P.swarmSpeed);
@@ -644,7 +957,10 @@ private:
         const float sepR = juce::jmax (0.3f, P.spread * 1.2f / std::cbrt ((float) N));
         const float t = (float) tick * dt;
         const float drag[3] = { attr[0] - prevAttr[0], attr[1] - prevAttr[1], attr[2] - prevAttr[2] };
-        const float normGain = juce::Decibels::decibelsToGain (P.swarmDb) / std::sqrt ((float) N * juce::jlimit (0.05f, 1.0f, P.density) * 0.5f + 0.5f);
+        const float normGain = juce::Decibels::decibelsToGain (P.swarmDb) * swellGain()
+                             / std::sqrt ((float) N * juce::jlimit (0.05f, 1.0f, P.density) * 0.5f + 0.5f);
+        // in a stadium the level is relative to the nearest seats, so the bowl is not lost in distance
+        const float distRef = stadium ? juce::jmax (1.0f, stadiumNear) : 1.0f;
 
         for (int k = 0; k < kMaxAgents; ++k)
         {
@@ -656,56 +972,56 @@ private:
             ++active;
             agentVoice (k);
 
-            // ---- flocking (a few neighbours per step, rotating: cheap and deterministic)
-            float coh[3] {}, sep[3] {}, ali[3] {};
-            int nn = 0;
-            if (N > 1)
+            if (! stadium)
             {
-                for (int m = 0; m < 10; ++m)
+                // ---- flocking (a few neighbours per step, rotating: cheap and deterministic)
+                float coh[3] {}, sep[3] {}, ali[3] {};
+                int nn = 0;
+                if (N > 1)
                 {
-                    const int j = (k + 1 + ((m * 37 + (int) tick * 7) % (N - 1))) % N;
-                    if (j == k) continue;
-                    const auto& b = agent[(size_t) j];
-                    float d[3] = { a.pos[0] - b.pos[0], a.pos[1] - b.pos[1], a.pos[2] - b.pos[2] };
-                    const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                    for (int c = 0; c < 3; ++c) { coh[c] += b.pos[c]; ali[c] += b.vel[c]; }
-                    if (dd < sepR * sepR && dd > 1e-6f)
-                        for (int c = 0; c < 3; ++c) sep[c] += d[c] / dd * sepR;
-                    ++nn;
+                    for (int m = 0; m < 10; ++m)
+                    {
+                        const int j = (k + 1 + ((m * 37 + (int) tick * 7) % (N - 1))) % N;
+                        if (j == k) continue;
+                        const auto& b = agent[(size_t) j];
+                        float d[3] = { a.pos[0] - b.pos[0], a.pos[1] - b.pos[1], a.pos[2] - b.pos[2] };
+                        const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        for (int c = 0; c < 3; ++c) { coh[c] += b.pos[c]; ali[c] += b.vel[c]; }
+                        if (dd < sepR * sepR && dd > 1e-6f)
+                            for (int c = 0; c < 3; ++c) sep[c] += d[c] / dd * sepR;
+                        ++nn;
+                    }
                 }
-            }
-            float des[3] {};
-            const float inv = 1.0f / P.spread;
-            for (int c = 0; c < 3; ++c)
-            {
-                if (nn > 0)
+                float des[3] {};
+                const float inv = 1.0f / P.spread;
+                for (int c = 0; c < 3; ++c)
                 {
-                    des[c] += P.cohesion * (coh[c] / (float) nn - a.pos[c]) * inv * speed * 1.5f;
-                    des[c] += P.alignment * (ali[c] / (float) nn);
+                    if (nn > 0)
+                    {
+                        des[c] += P.cohesion * (coh[c] / (float) nn - a.pos[c]) * inv * speed * 1.5f;
+                        des[c] += P.alignment * (ali[c] / (float) nn);
+                    }
+                    des[c] += P.separation * sep[c] * speed;
+                    des[c] += P.attract * (attr[c] - a.pos[c]) * inv * speed;
                 }
-                des[c] += P.separation * sep[c] * speed;
-                des[c] += P.attract * (attr[c] - a.pos[c]) * inv * speed;
-            }
-            // wander: smooth, seeded
-            const float w1 = 0.13f + 0.21f * hash01 (P.seed, k, 9), w2 = 0.11f + 0.19f * hash01 (P.seed, k, 10);
-            des[0] += P.wander * speed * std::sin (t * w1 * 6.28f + 7.0f * hash01 (P.seed, k, 11)) * 1.5f;
-            des[1] += P.wander * speed * std::cos (t * w2 * 6.28f + 7.0f * hash01 (P.seed, k, 12)) * 1.5f;
-            des[2] += P.wander * speed * P.height * std::sin (t * (w1 + w2) * 3.14f + 7.0f * hash01 (P.seed, k, 13));
-            // stay within Spread of the centre, and within Height of its level
-            float off[3] = { a.pos[0] - attr[0], a.pos[1] - attr[1], a.pos[2] - attr[2] };
-            const float od = std::sqrt (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
-            if (od > P.spread)
-                for (int c = 0; c < 3; ++c) des[c] -= off[c] / od * (od - P.spread) * inv * (speed + 1.0f) * 3.0f;
-            des[2] -= off[2] * (1.0f - P.height) * 3.0f;
+                const float w1 = 0.13f + 0.21f * hash01 (P.seed, k, 9), w2 = 0.11f + 0.19f * hash01 (P.seed, k, 10);
+                des[0] += P.wander * speed * std::sin (t * w1 * 6.28f + 7.0f * hash01 (P.seed, k, 11)) * 1.5f;
+                des[1] += P.wander * speed * std::cos (t * w2 * 6.28f + 7.0f * hash01 (P.seed, k, 12)) * 1.5f;
+                des[2] += P.wander * speed * P.height * std::sin (t * (w1 + w2) * 3.14f + 7.0f * hash01 (P.seed, k, 13));
+                float off[3] = { a.pos[0] - attr[0], a.pos[1] - attr[1], a.pos[2] - attr[2] };
+                const float od = std::sqrt (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
+                if (od > P.spread)
+                    for (int c = 0; c < 3; ++c) des[c] -= off[c] / od * (od - P.spread) * inv * (speed + 1.0f) * 3.0f;
+                des[2] -= off[2] * (1.0f - P.height) * 3.0f;
 
-            const float steer = juce::jmin (1.0f, 2.5f * dt);
-            for (int c = 0; c < 3; ++c) a.vel[c] += (des[c] - a.vel[c]) * steer;
-            const float vmag = std::sqrt (a.vel[0] * a.vel[0] + a.vel[1] * a.vel[1] + a.vel[2] * a.vel[2]);
-            const float vmax = speed * 1.6f + 0.2f;
-            if (vmag > vmax) for (int c = 0; c < 3; ++c) a.vel[c] *= vmax / vmag;
-            // move, and follow the centre as it travels (a teleport moves the whole swarm)
-            for (int c = 0; c < 3; ++c) a.pos[c] += a.vel[c] * dt + drag[c];
-            if (! std::isfinite (a.pos[0] + a.pos[1] + a.pos[2] + a.vel[0] + a.vel[1] + a.vel[2])) seedAgent (k);
+                const float steer = juce::jmin (1.0f, 2.5f * dt);
+                for (int c = 0; c < 3; ++c) a.vel[c] += (des[c] - a.vel[c]) * steer;
+                const float vmag = std::sqrt (a.vel[0] * a.vel[0] + a.vel[1] * a.vel[1] + a.vel[2] * a.vel[2]);
+                const float vmax = speed * 1.6f + 0.2f;
+                if (vmag > vmax) for (int c = 0; c < 3; ++c) a.vel[c] *= vmax / vmag;
+                for (int c = 0; c < 3; ++c) a.pos[c] += a.vel[c] * dt + drag[c];
+                if (! std::isfinite (a.pos[0] + a.pos[1] + a.pos[2] + a.vel[0] + a.vel[1] + a.vel[2])) seedAgent (k);
+            }
 
             // ---- audio targets
             float az, el, d;
@@ -716,7 +1032,8 @@ private:
             a.d0 = first ? dop : a.d1;
             a.d1 = first ? dop : slewDelay (a.d0, dop);
             a.g0 = first ? 0.0f : a.g1;
-            a.g1 = std::pow (1.0f / juce::jmax (1.0f, d), P.distLaw) * a.level * normGain;
+            a.g1 = std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw) * a.level * normGain
+                 * (stadium ? waveGain (a.angle) : 1.0f);
             a.a0 = first ? onePole (20000.0f) : a.a1;
             a.a1 = onePole (P.airAbs ? 20000.0f / (1.0f + d / 25.0f) : 20000.0f);
             a.s0 = a.s1;
@@ -737,11 +1054,72 @@ private:
         swarmActive = active > 0;
     }
 
+    //--------------------------------------------------------------------------
+    // Mass: thousands more voices, as short grains read from the recent input and spread
+    // over fixed points around (the stands, or a shell around the swarm).
+    uint32_t nextRandom() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+    float rand01() { return (float) (nextRandom() & 0xFFFFFF) / 16777216.0f; }
+
+    void controlMass()
+    {
+        massActive = P.swarmOn && P.mass > 0.001f;
+        if (! massActive && ! massFading) return;
+        const bool stadium = P.swarmLayout == LayoutStadium;
+        const float distRef = stadium ? juce::jmax (1.0f, stadiumNear) : 1.0f;
+        const float base = P.mass * juce::Decibels::decibelsToGain (P.swarmDb) * swellGain() * 2.0f
+                         / std::sqrt ((float) (kMassStreams * kMassGrains) * 0.36f);
+        float peak = 0.0f;
+        for (int m = 0; m < kMassStreams; ++m)
+        {
+            auto& ms = mass[(size_t) m];
+            float p[3];
+            if (stadium) stadiumPoint (m, 977, p, ms.angle);
+            else
+            {
+                // a shell around the swarm centre, a little bigger than the swarm
+                const float th = juce::MathConstants<float>::twoPi * hash01 (P.seed, m, 71);
+                const float ph = std::acos (2.0f * hash01 (P.seed, m, 72) - 1.0f);
+                const float r = P.spread * 1.3f;
+                p[0] = attr[0] + r * std::sin (ph) * std::cos (th);
+                p[1] = attr[1] + r * std::sin (ph) * std::sin (th);
+                p[2] = attr[2] + r * std::cos (ph) * juce::jmax (0.1f, P.height);
+                ms.angle = th;
+            }
+            float az, el, d;
+            Spatial::toDirection (p[0], p[1], p[2], az, el, d);
+            d = juce::jmax (1.0f, d);
+            ms.g0 = ms.g1;
+            ms.g1 = massActive ? base * std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw * 0.7f) * (stadium ? waveGain (ms.angle) : 1.0f) : 0.0f;
+            ms.lpA = onePole (juce::jmin (9000.0f, 20000.0f / (1.0f + d / 25.0f)));
+            ms.s0 = ms.s1;
+            if (layout != nullptr)
+            {
+                if (layout->isSparse()) layout->sparse (az, el, ms.s1, ms.hint);
+                else if (bed != nullptr) bed->sparse (az, el, ms.s1, ms.hint);
+            }
+            if (ms.s0.n == 0) ms.s0 = ms.s1;
+            peak = juce::jmax (peak, ms.g0, ms.g1);
+        }
+        massFading = peak > 0.0f;
+    }
+
+    void restartGrain (MassGrain& g)
+    {
+        g.len = (0.025f + 0.07f * rand01()) * (float) sr;
+        g.pos = 0.0f;
+        const float jitter = juce::jmax (P.pitchJitter, 80.0f);
+        g.rate = std::pow (2.0f, (rand01() * 2.0f - 1.0f) * jitter / 1200.0f);
+        const float margin = std::abs (1.0f - g.rate) * g.len + 64.0f;
+        const float window = juce::jmin ((float) histLen - 8192.0f - margin, juce::jmax (0.3f, P.timeSpreadMs * 0.001f + 0.5f) * (float) sr);
+        g.start = margin + rand01() * juce::jmax (1.0f, window);
+        g.ch = feed[(size_t) (nextRandom() % (uint32_t) feedCount)];
+    }
+
     //==========================================================================
     float readHist (int ch, float delay) const     // cubic (Hermite) read, delay in samples behind the write head
     {
-        const float rp = (float) histW - delay;
-        const int i = (int) std::floor (rp);
+        const float rp = (float) (histW + histLen) - delay;
+        const int i = (int) rp;
         const float f = rp - (float) i;
         const int m = histLen - 1;
         const float* h = hist[(size_t) ch].data();
@@ -779,47 +1157,68 @@ private:
         const int outCh = L->outChannels;
         const bool ambi = L->kind == Spatial::Kind::ambisonics;
         const float maxDelay = (float) histLen - 2048.0f;
+        const bool useBed = ambi && (swarmActive || massActive || massFading);
 
         for (int b = 0; b < B; ++b) std::fill (bus[(size_t) b].begin(), bus[(size_t) b].begin() + len, 0.0f);
-        if (swarmActive && ambi) for (auto& bb : bedBus) std::fill (bb.begin(), bb.begin() + len, 0.0f);
+        if (useBed) for (auto& bb : bedBus) std::fill (bb.begin(), bb.begin() + len, 0.0f);
+
+        int seenCount = 0;
+        for (int c = 0; c < kMaxInputs; ++c) if (inputSeen[(size_t) c]) ++seenCount;
+        const float mixGain = 1.0f / std::sqrt ((float) juce::jmax (1, seenCount));
 
         for (int i = 0; i < len; ++i)
         {
-            // ---- input into the history (sanitised: no NaN, no absurd levels)
-            for (int c = 0; c < 2; ++c)
+            // ---- inputs into the history (sanitised: no NaN, no absurd levels)
+            float mix = 0.0f;
+            for (int c = 0; c < kMaxInputs; ++c)
             {
                 float x = in[c] != nullptr ? in[c][start + i] : 0.0f;
                 if (! std::isfinite (x)) x = 0.0f;
-                hist[(size_t) c][(size_t) histW] = juce::jlimit (-16.0f, 16.0f, x);
+                x = juce::jlimit (-16.0f, 16.0f, x);
+                if (x != 0.0f && ! inputSeen[(size_t) c] && std::abs (x) > 1e-6f) { inputSeen[(size_t) c] = true; viewInputSeen[(size_t) c].store (true); }
+                hist[(size_t) c][(size_t) histW] = x;
+                mix += x;
             }
+            hist[kMixChannel][(size_t) histW] = mix * mixGain;
             const float a = (float) (ctrlPos + i + 1) / (float) kCtrl;     // position inside the control step
             float roomSend = 0.0f, lfeSum = 0.0f;
 
-            // ---- lead source
-            const float dly = juce::jlimit (3.0f, maxDelay, leadD0 + (leadD1 - leadD0) * a);
-            const float g = (leadGain0 + (leadGain1 - leadGain0) * a) * leadJumpFade;
-            if (g > 0.0f || leadGain0 > 0.0f)
+            // ---- sources
+            for (int si = 0; si < kMaxSources; ++si)
             {
-                const float coef = leadA0 + (leadA1 - leadA0) * a;
-                float xs[2];
-                for (int s = 0; s < 2; ++s)
+                auto& s = source[(size_t) si];
+                if (s.jumping)
                 {
-                    float x = readHist (s, dly);
-                    leadLp[s] += (x - leadLp[s]) * coef;               // air absorption / occlusion
-                    x = leadLp[s];
-                    leadNf[s] += (x - leadNf[s]) * nfCoef;            // near-field low boost
-                    xs[s] = (x + nfAmount * leadNf[s]) * g;
+                    s.jumpFade = juce::jmax (0.0f, s.jumpFade - jumpStep);
+                    if (s.jumpFade <= 0.0f) { s.jumping = false; s.snapPending = true; }
                 }
-                if (! inputStereo) xs[1] = xs[0];
-                const float* g0L = leadGPrev[0].data(); const float* g1L = leadG[0].data();
-                const float* g0R = leadGPrev[1].data(); const float* g1R = leadG[1].data();
-                if (inputStereo)
+                else s.jumpFade = juce::jmin (1.0f, s.jumpFade + jumpStep);
+                if (s.g0 <= 0.0f && s.g1 <= 0.0f) continue;
+                if (s.ch0 < 0) continue;
+                const float g = (s.g0 + (s.g1 - s.g0) * a) * s.jumpFade;
+                const float dly = juce::jlimit (3.0f, maxDelay, s.d0 + (s.d1 - s.d0) * a);
+                const float coef = s.a0 + (s.a1 - s.a0) * a;
+                const int chs[2] = { s.ch0, s.ch1 };
+                float xs[2];
+                for (int k = 0; k < (s.stereo ? 2 : 1); ++k)
+                {
+                    float x = readHist (chs[k], dly);
+                    s.lp[k] += (x - s.lp[k]) * coef;               // air absorption / occlusion
+                    x = s.lp[k];
+                    s.nf[k] += (x - s.nf[k]) * nfCoef;            // near-field low boost
+                    xs[k] = (x + s.nfAmount * s.nf[k]) * g;
+                }
+                const float* g0L = s.GPrev[0].data(); const float* g1L = s.G[0].data();
+                if (s.stereo)
+                {
+                    const float* g0R = s.GPrev[1].data(); const float* g1R = s.G[1].data();
                     for (int b = 0; b < B; ++b)
                         bus[(size_t) b][(size_t) i] += xs[0] * (g0L[b] + (g1L[b] - g0L[b]) * a) + xs[1] * (g0R[b] + (g1R[b] - g0R[b]) * a);
+                }
                 else
                     for (int b = 0; b < B; ++b)
                         bus[(size_t) b][(size_t) i] += xs[0] * (g0L[b] + (g1L[b] - g0L[b]) * a);
-                const float mono = inputStereo ? 0.5f * (xs[0] + xs[1]) : xs[0];
+                const float mono = s.stereo ? 0.5f * (xs[0] + xs[1]) : xs[0];
                 roomSend += mono;
                 lfeSum += mono;
             }
@@ -840,8 +1239,8 @@ private:
                         if (ag.evLeft <= 0) startEvent (k);
                         --ag.evLeft; ++ag.evPos;
                         if (! ag.evOn) continue;
-                        const float ph = (float) ag.evPos / (float) ag.evLen;
-                        env = std::sin (juce::MathConstants<float>::pi * juce::jlimit (0.0f, 1.0f, ph));
+                        const float ph = juce::jlimit (0.0f, 1.0f, (float) ag.evPos / (float) ag.evLen);
+                        env = 4.0f * ph * (1.0f - ph);
                         env *= env;
                     }
                     const float d = ag.d0 + (ag.d1 - ag.d0) * a;
@@ -882,6 +1281,42 @@ private:
                         for (int s = 0; s < ag.s1.n; ++s) bus[(size_t) ag.s1.idx[s]][(size_t) i] += y1 * ag.s1.g[s];
                     }
                     roomSend += y;
+                    lfeSum += y;
+                }
+            }
+
+            // ---- mass layer
+            if (massActive || massFading)
+            {
+                for (int m = 0; m < kMassStreams; ++m)
+                {
+                    auto& ms = mass[(size_t) m];
+                    const float gm = ms.g0 + (ms.g1 - ms.g0) * a;
+                    if (gm <= 0.0f) continue;
+                    float x = 0.0f;
+                    for (auto& g : ms.g)
+                    {
+                        if (g.pos >= g.len) restartGrain (g);
+                        const float ph = g.pos / g.len;
+                        const float w = 4.0f * ph * (1.0f - ph);
+                        const float rd = g.start + (1.0f - g.rate) * g.pos;
+                        x += w * w * readHistLinear (g.ch, juce::jlimit (1.0f, maxDelay, rd));
+                        g.pos += 1.0f;
+                    }
+                    ms.lp += (x - ms.lp) * ms.lpA;
+                    const float y = ms.lp * gm;
+                    const float y0 = y * (1.0f - a), y1 = y * a;
+                    if (ambi)
+                    {
+                        for (int s = 0; s < ms.s0.n; ++s) bedBus[(size_t) ms.s0.idx[s]][(size_t) i] += y0 * ms.s0.g[s];
+                        for (int s = 0; s < ms.s1.n; ++s) bedBus[(size_t) ms.s1.idx[s]][(size_t) i] += y1 * ms.s1.g[s];
+                    }
+                    else
+                    {
+                        for (int s = 0; s < ms.s0.n; ++s) bus[(size_t) ms.s0.idx[s]][(size_t) i] += y0 * ms.s0.g[s];
+                        for (int s = 0; s < ms.s1.n; ++s) bus[(size_t) ms.s1.idx[s]][(size_t) i] += y1 * ms.s1.g[s];
+                    }
+                    roomSend += y * 0.5f;
                     lfeSum += y;
                 }
             }
@@ -941,7 +1376,7 @@ private:
         }
 
         // ---- swarm bed -> Ambisonics
-        if (swarmActive && ambi)
+        if (useBed)
             for (int p = 0; p < kBedPoints; ++p)
             {
                 const float* gp = bedGain[(size_t) p].data();
@@ -1011,7 +1446,6 @@ private:
 
         for (int i = 0; i < len; ++i)
         {
-            // fades: layout switch, panic, start-up, lead teleport
             if (switching || panicking) globalFade = juce::jmax (0.0f, globalFade - quick);
             else if (globalFade < 1.0f) globalFade = juce::jmin (1.0f, globalFade + (fadeInPending ? fadeStep : quick));
             if (globalFade <= 0.0f)
@@ -1020,12 +1454,6 @@ private:
                 if (panicking) { panicking = false; resetState (true); }
             }
             if (globalFade >= 1.0f) fadeInPending = false;
-            if (leadJumping)
-            {
-                leadJumpFade = juce::jmax (0.0f, leadJumpFade - quick * 2.0f);
-                if (leadJumpFade <= 0.0f) { leadJumping = false; leadSnapPending = true; }
-            }
-            else leadJumpFade = juce::jmin (1.0f, leadJumpFade + quick * 2.0f);
 
             const float gain = outGain * globalFade * (mismatch && P.muteMismatch ? 0.0f : 1.0f);
             float peak = 0.0f;
@@ -1087,10 +1515,10 @@ private:
         a.evLen = juce::jmax (64, (int) (P.grainMs * 0.001f * (float) sr * (0.5f + r)));
         a.evLeft = a.evLen; a.evPos = 0;
         a.evOn = hash01 (P.seed * 131 + k, a.evIndex, 22) < P.density;
-        // grains read from somewhere in the recent input; the margin lets the pitch move the read point
         const float margin = std::abs (1.0f - a.pitch) * (float) a.evLen + 64.0f;
-        const float window = juce::jmax (P.timeSpreadMs * 0.001f * (float) sr, (float) a.evLen * 2.0f);
-        a.grainStart = margin + hash01 (P.seed * 131 + k, a.evIndex, 23) * window;
+        const float window = juce::jmin ((float) histLen - 8192.0f - margin,
+                                         juce::jmax (P.timeSpreadMs * 0.001f * (float) sr, (float) a.evLen * 2.0f));
+        a.grainStart = margin + hash01 (P.seed * 131 + k, a.evIndex, 23) * juce::jmax (1.0f, window);
         if (P.swarmSource == SrcLive) a.grainStart = 0.0f;
     }
 
@@ -1123,8 +1551,8 @@ private:
                     float x;
                     if (m.delay > 0.0f)
                     {
-                        const float rp = (float) binW - m.delay;
-                        const int ii = (int) std::floor (rp);
+                        const float rp = (float) (binW + 256) - m.delay;
+                        const int ii = (int) rp;
                         const float f = rp - (float) ii;
                         x = line[(size_t) (ii & 255)] + (line[(size_t) ((ii + 1) & 255)] - line[(size_t) (ii & 255)]) * f;
                     }
@@ -1161,34 +1589,29 @@ private:
     bool switching = false, panicking = false, fadeInPending = true;
     std::atomic<bool> panicRequest { false };
     float globalFade = 0.0f;
-    bool inputStereo = false;
 
     int ctrlPos = 0;
     int64_t tick = 0;
+    double clockSec = 0.0, freeTime = 0.0;
+    float jumpStep = 1.0f / 480.0f;
 
-    // history of the input (2 channels), read by the lead, the agents and their Doppler
-    std::array<std::vector<float>, 2> hist;
+    // history of the inputs (16) and of their mix, read by sources, agents, mass and Doppler
+    std::array<std::vector<float>, kHistChannels> hist;
     int histLen = 0, histW = 0;
+    std::array<bool, kMaxInputs> inputSeen {};
 
-    // path
+    // paths
     juce::SpinLock pathLock;
     std::array<PathPoint, kMaxPathPoints> pathIn {}, path {};
     int pathInCount = 0, pathCount = 0, pathInVersion = 0, pathVersion = 0;
-    static constexpr int kArc = 256;
-    std::array<float, kArc + 1> arc {};
-    std::array<float, 8> pathKey { { -1, 0, 0, 0, 0, 0, 0, 0 } };
-    float pathLength = 1.0f;
-    double pathU = 0.0;
+    PathState group;
+    bool groupInit = false;
+    float gAz = 0, gEl = 0, gDist = 6;
 
-    // lead
-    float lead[3] { 0, 3, 0 };
-    bool leadInit = false, leadSnap = true, leadJumping = false, leadSnapPending = false;
-    float leadJumpFade = 1.0f;
-    float sAz = 0, sEl = 0, sDist = 3;
-    float leadD0 = 0, leadD1 = 0, leadGain0 = 0, leadGain1 = 0, leadA0 = 1, leadA1 = 1;
-    float leadLp[2] {}, leadNf[2] {};
-    float nfAmount = 0.0f, nfCoef = 0.026f;
-    std::array<std::array<float, Spatial::maxBuses>, 2> leadG {}, leadGPrev {};
+    // sources
+    std::array<Source, kMaxSources> source;
+    float nfCoef = 0.026f;
+    float roomRef[3] { 0, 3, 0 };
 
     // room
     std::vector<float> roomLine, preLine;
@@ -1208,11 +1631,20 @@ private:
     // swarm
     std::array<Agent, kMaxAgents> agent;
     int agentsSeeded = -1;
+    std::array<float, 5> stadiumKey {};
+    float stadiumRy = 50.0f, stadiumNear = 48.0f;
     bool swarmInit = false, swarmActive = false;
     float attr[3] { 0, 3, 0 }, prevAttr[3] { 0, 3, 0 };
     float fadeCoef = 0.002f;
+    std::array<int, kMaxSources * 2> feed {};
+    int feedCount = 1;
     std::array<std::array<float, kCtrl>, kBedPoints> bedBus {};
     std::array<std::array<float, Spatial::maxBuses>, kBedPoints> bedGain {};
+
+    // mass
+    std::array<MassStream, kMassStreams> mass;
+    bool massActive = false, massFading = false;
+    uint32_t rng = 0x12345678u;
 
     // binaural head model
     struct EarModel { float delay = 0, shadow = 1, lowGain = 1, pinna = 1; };

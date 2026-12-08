@@ -38,6 +38,13 @@ static juce::AudioBuffer<float> chirps (double sr, double secs)
     return b;
 }
 
+// Source 1 on inputs 1-2, placed on its own (outside the formation).
+static void single (migr::Params& p, float az, float dist, int mode = migr::PathFree, float speed = 0.0f)
+{
+    auto& s = p.src[0];
+    s.input = migr::kMaxInputs + 1; s.follow = false; s.az = az; s.dist = dist; s.pathMode = mode; s.speed = speed;
+}
+
 struct Run { juce::AudioBuffer<float> out; double seconds = 0.0; };
 
 static Run render (const migr::Params& p, const Spatial::Layout* layout, const juce::AudioBuffer<float>& src,
@@ -53,18 +60,19 @@ static Run render (const migr::Params& p, const Spatial::Layout* layout, const j
     Run r;
     r.out.setSize (channels, total);
     r.out.clear();
-    juce::AudioBuffer<float> io (juce::jmax (2, channels), block);
+    const int ins = src.getNumChannels();
+    juce::AudioBuffer<float> io (juce::jmax (ins, channels), block);
     migr::Transport tr; tr.playing = playing; tr.hasTime = true; tr.hasPpq = true; tr.bpm = 120.0;
     const auto t0 = juce::Time::getHighResolutionTicks();
     for (int pos = 0; pos < total; pos += block)
     {
         const int n = juce::jmin (block, total - pos);
-        io.setSize (juce::jmax (2, channels), n, false, false, true);
+        io.setSize (juce::jmax (ins, channels), n, false, false, true);
         io.clear();
-        for (int c = 0; c < 2; ++c) io.copyFrom (c, 0, src, c, pos, n);
+        for (int c = 0; c < ins; ++c) io.copyFrom (c, 0, src, c, pos, n);
         tr.timeSec = pos / sr;
         tr.ppq = tr.timeSec * 2.0;
-        e.process (io, 2, tr, p);
+        e.process (io, ins, tr, p);
         for (int c = 0; c < channels; ++c) r.out.copyFrom (c, pos, io, c, 0, n);
     }
     r.seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
@@ -125,7 +133,8 @@ int main (int argc, char** argv)
         auto src = chirps (sr, 4.0);
         auto bench = [&] (const char* what, std::function<void (migr::Params&)> f)
         {
-            migr::Params p; p.swarmOn = true; p.agents = 96; p.pathMode = migr::PathOrbit; p.speed = 6; p.dist = 8;
+            migr::Params p; p.swarmOn = true; p.agents = 96; p.formAroundYou = false; p.pathMode = migr::PathOrbit; p.speed = 6; p.dist = 8;
+            single (p, 0.0f, 8.0f);
             f (p);
             auto r = render (p, L.get(), src, sr, 2);
             std::printf ("%-40s %5.1f %%\n", what, r.seconds / 4.0 * 100.0);
@@ -233,7 +242,7 @@ int main (int argc, char** argv)
     // 2. Doppler: a 1 kHz tone passing by at 20 m/s
     {
         migr::Params p;
-        p.pathMode = migr::PathPassBy; p.az = 90.0f; p.dist = 3.0f; p.pathSize = 60.0f; p.speed = 20.0f;
+        single (p, 90.0f, 3.0f, migr::PathPassBy, 20.0f); p.pathSize = 60.0f;
         p.reflDb = -60.0f; p.revDb = -60.0f; p.airAbs = false; p.distLaw = 0.0f; p.focus = 0.0f;
         auto src = sine (sr, 6.0, 1000.0f, 0.3f);
         auto r = render (p, layouts[0].get(), src, sr, 2, 256, false);
@@ -252,7 +261,7 @@ int main (int argc, char** argv)
     // 3. Binaural: a source on the right is louder in the right ear
     {
         migr::Params p;
-        p.az = 90.0f; p.dist = 2.0f; p.reflDb = -60.0f; p.revDb = -60.0f;
+        single (p, 90.0f, 2.0f); p.reflDb = -60.0f; p.revDb = -60.0f;
         auto src = chirps (sr, 2.0);
         auto r = render (p, layouts[1].get(), src, sr, 2);
         const float l = rms (r.out, 0, (int) sr / 2, (int) sr), rr = rms (r.out, 1, (int) sr / 2, (int) sr);
@@ -263,7 +272,7 @@ int main (int argc, char** argv)
     // 4. Safety: very loud input stays under the ceiling, NaN input is ignored
     {
         migr::Params p;
-        p.outDb = 12.0f; p.dist = 0.5f; p.ceilingDb = -1.0f;
+        p.outDb = 12.0f; single (p, 0.0f, 0.5f); p.ceilingDb = -1.0f;
         auto src = sine (sr, 2.0, 200.0f, 4.0f);
         src.setSample (0, 1000, std::numeric_limits<float>::quiet_NaN());
         src.setSample (1, 2000, std::numeric_limits<float>::infinity());
@@ -276,7 +285,8 @@ int main (int argc, char** argv)
     // 5. Swarm: 256 agents, 7th-order Ambisonics (64 ch), moving, room on; cost and level
     {
         migr::Params p;
-        p.swarmOn = true; p.agents = 256; p.leadOn = false; p.pathMode = migr::PathOrbit; p.speed = 6.0f; p.dist = 8.0f;
+        p.swarmOn = true; p.agents = 256; p.leadOn = false; p.formAroundYou = false; p.pathMode = migr::PathOrbit; p.speed = 6.0f; p.dist = 8.0f;
+        single (p, 0.0f, 8.0f);
         p.pitchJitter = 200.0f; p.density = 0.7f; p.swarmSource = migr::SrcGrains; p.grainMs = 90.0f;
         auto src = chirps (sr, 4.0);
         auto r = render (p, layouts[26].get(), src, sr, 64);
@@ -300,7 +310,8 @@ int main (int argc, char** argv)
     // 6. Determinism: same result whatever the host block size
     {
         migr::Params p;
-        p.swarmOn = true; p.agents = 40; p.pathMode = migr::PathFigure8; p.speed = 7.0f; p.density = 0.6f;
+        p.swarmOn = true; p.agents = 40; p.formAroundYou = false; p.pathMode = migr::PathFigure8; p.speed = 7.0f; p.density = 0.6f;
+        p.src[0].input = migr::kMaxInputs + 1;
         p.pitchJitter = 50.0f; p.swarmSource = migr::SrcGrains;
         std::vector<migr::PathPoint> pts { { -5, 5, 0 }, { 5, 5, 1 }, { 5, -5, 0 }, { -5, -5, -1 } };
         auto src = chirps (sr, 3.0);
@@ -311,7 +322,7 @@ int main (int argc, char** argv)
             for (int i = 0; i < a.out.getNumSamples(); ++i) diff = juce::jmax (diff, std::abs (a.out.getSample (c, i) - b.out.getSample (c, i)));
         check (diff == 0.0f, "Same output with 256- and 300-sample blocks (max difference " + juce::String (diff) + ")");
 
-        p.swarmOn = false; p.pathMode = migr::PathDrawn; p.speed = 10.0f;
+        p.swarmOn = false; single (p, 0.0f, 5.0f, migr::PathDrawn, 10.0f);
         auto d = render (p, layouts[5].get(), src, sr, 8, 256, true, &pts);
         check (finite (d.out) && peak (d.out) > 0.01f, "Drawn path plays");
         write (d.out, sr, "migrations_drawn_ring8.wav");
@@ -321,12 +332,81 @@ int main (int argc, char** argv)
     {
         migr::Params p;
         p.reflDb = -6.0f; p.revDb = -6.0f; p.roomDecay = 2.0f;
+        single (p, 0.0f, 3.0f);
         juce::AudioBuffer<float> click (2, (int) (sr * 3));
         click.clear();
         click.setSample (0, 100, 0.8f); click.setSample (1, 100, 0.8f);
         auto r = render (p, layouts[0].get(), click, sr, 2);
         const float tail = rms (r.out, 0, (int) (0.3 * sr), (int) (0.5 * sr));
         check (tail > 1e-4f && finite (r.out), "Room: tail level after 300 ms " + juce::String (juce::Decibels::gainToDecibels (tail), 1) + " dB");
+    }
+
+    // 8. Several inputs: four tones on inputs 1-4, four sources in a circle formation around you.
+    //    On a ring of 8 with channel 1 in front, slots at 0, 90, 180 and -90 degrees land on
+    //    channels 1, 3, 5 and 7: each tone must come out mostly on its own channel.
+    {
+        migr::Params p;
+        const float freqs[4] = { 220.0f, 330.0f, 550.0f, 770.0f };
+        juce::AudioBuffer<float> in (4, (int) (sr * 2));
+        for (int c = 0; c < 4; ++c)
+        {
+            for (int i = 0; i < in.getNumSamples(); ++i) in.setSample (c, i, 0.3f * (float) std::sin (juce::MathConstants<double>::twoPi * freqs[c] * i / sr));
+            p.src[(size_t) c].input = c + 1;
+        }
+        p.formation = migr::FormCircle; p.formAroundYou = true; p.formRadius = 4.0f; p.formRotate = 0.0f;
+        p.reflDb = -60.0f; p.revDb = -60.0f; p.focus = 1.0f;
+        auto ring = Spatial::build (5, true);
+        auto r = render (p, ring.get(), in, sr, 8);
+        auto goertzel = [&] (int ch, float f)
+        {
+            const int n0 = (int) sr, n = (int) sr / 2;
+            const double w = juce::MathConstants<double>::twoPi * f / sr, k = 2.0 * std::cos (w);
+            double s1 = 0, s2 = 0;
+            for (int i = 0; i < n; ++i) { const double s0 = r.out.getSample (ch, n0 + i) + k * s1 - s2; s2 = s1; s1 = s0; }
+            return std::sqrt (s1 * s1 + s2 * s2 - k * s1 * s2);
+        };
+        const int expect[4] = { 0, 2, 4, 6 };
+        bool ok = finite (r.out);
+        juce::String got;
+        for (int c = 0; c < 4; ++c)
+        {
+            int best = 0; double bv = 0;
+            for (int ch = 0; ch < 8; ++ch) { const double v = goertzel (ch, freqs[c]); if (v > bv) { bv = v; best = ch; } }
+            got << (best + 1) << " ";
+            if (best != expect[c]) ok = false;
+        }
+        check (ok, "4 inputs -> 4 sources in a circle: tones land on channels " + got + "(expected 1 3 5 7)");
+
+        // a silent input does not take a place in the formation
+        juce::AudioBuffer<float> two (4, in.getNumSamples());
+        two.clear();
+        two.copyFrom (0, 0, in, 0, 0, in.getNumSamples());
+        two.copyFrom (1, 0, in, 1, 0, in.getNumSamples());
+        auto r2 = render (p, ring.get(), two, sr, 8);
+        float e[8];
+        for (int ch = 0; ch < 8; ++ch) e[ch] = rms (r2.out, ch, (int) sr, (int) sr / 2);
+        check (e[0] > 4.0f * e[2] && e[4] > 4.0f * e[2], "2 of 4 inputs playing: the 2 sources spread to opposite sides (front and back)");
+    }
+
+    // 9. Stadium: 256 voices on 3 tiers plus the mass layer, from one sample
+    {
+        migr::Params p;
+        p.src[0].input = migr::kMaxInputs + 1;
+        p.swarmOn = true; p.swarmLayout = migr::LayoutStadium; p.agents = 256; p.mass = 0.7f; p.swell = 0.45f; p.wave = 0.3f;
+        p.swarmSource = migr::SrcGrains; p.pitchJitter = 300.0f; p.timeSpreadMs = 2000.0f; p.density = 0.7f; p.grainMs = 600.0f;
+        p.levelSpreadDb = 9.0f; p.swarmDb = 6.0f; p.roomSize = 60.0f; p.roomDecay = 2.4f; p.roomDamp = 0.65f; p.reflDb = -14.0f; p.revDb = -14.0f;
+        auto src = chirps (sr, 6.0);
+        auto r = render (p, layouts[1].get(), src, sr, 2);
+        const float level = juce::Decibels::gainToDecibels (rms (r.out, 0, (int) (2 * sr), (int) (3 * sr)));
+        check (finite (r.out) && level > -40.0f && peak (r.out) < 1.0f,
+               "Stadium, binaural: level " + juce::String (level, 1) + " dB RMS, CPU " + juce::String (r.seconds / 6.0 * 100.0, 1) + " % of real time");
+        write (r.out, sr, "migrations_stadium_binaural.wav");
+        auto r2 = render (p, layouts[26].get(), src, sr, 64);
+        check (finite (r2.out) && peak (r2.out) > 0.001f, "Stadium, 7th-order Ambisonics: CPU " + juce::String (r2.seconds / 6.0 * 100.0, 1) + " % of real time");
+        p.mass = 0.0f;
+        auto r3 = render (p, layouts[1].get(), src, sr, 2);
+        const float noMass = juce::Decibels::gainToDecibels (rms (r3.out, 0, (int) (2 * sr), (int) (3 * sr)));
+        check (level > noMass + 1.0f, "Mass layer adds " + juce::String (level - noMass, 1) + " dB of crowd");
     }
 
     std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures, failures == 1 ? "" : "s");

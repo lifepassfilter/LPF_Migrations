@@ -11,7 +11,7 @@ In your host it appears as **Migrations (Life Pass Filter)**.
 
 ![Scene](screenshot-scene.png)
 
-Version 0.1: the first working version. See *Not built yet* at the end.
+Version 0.2: **up to 16 inputs as 16 sources**, moving together in a formation or each on its own path, and a **stadium crowd** mode. See *Not built yet* at the end.
 
 ## Download
 
@@ -45,44 +45,59 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 
 ## The three views
 
-### Scene — place and move one sound
+### Scene — 16 sources, a formation, paths
 
 ![Scene](screenshot-scene.png)
 
-- **Top view**: you are in the middle, front is up. Drag the orange sound to set its direction and
-  distance; Alt-drag (or right-drag) for height; mouse wheel for distance. Arrow keys and Page Up / Page Down also work.
+- **Inputs and sources**: Migrations has 16 inputs. Each input is a numbered **source** (by default input 1 = source 1, and so on).
+  *Inputs...* switches to one source per stereo pair (1-2, 3-4...) or puts the mix of all inputs in source 1. Every source can
+  also pick any input, a pair or the mix. A source takes part only once its input has sound, so a stereo track gives two sources.
+  In Reaper, set the track to the number of channels you feed in (up to 16).
+- **The strip** at the top: *ALL* (the formation and the shared settings) and sources 1 to 16, with their colour, number and input
+  (dimmed when silent or off, M = muted, S = solo). `[` and `]` step through them.
+- **Formation** (default: *Circle* around you): the playing sources share a *Circle*, a *Line*, a *Grid* or a *Random swarm*
+  with a *Radius*, *Rotation* (turns per second, either way), *Spread*, *Height* and *Wobble*. Its centre is *Around you*, or
+  *On the path*: placed anywhere, or moving on *Orbit*, *Pass-by*, *Figure 8*, *Random walk* or *Drawn*, at a speed in m/s
+  (or synced to the song). *Off* lets every source go its own way.
+- **Each source**: input, level, width, mute / solo, its *Offset* (its place in the formation, also by dragging it), and
+  *Follows formation*. Untick it and the source has its own position and path (free, orbit, pass-by, figure 8, random walk, drawn)
+  with its own speed: one source can fly past while the others turn around you.
+- **Top view**: you are in the middle, front is up. Click a source to select it; drag it (its place in the formation, or its own
+  position); Alt-drag (or right-drag) for height; mouse wheel for distance. Arrow keys and Page Up / Page Down also work.
   The squares are the speakers of the current output format (filled ones are below ear level).
-- **Side view** (below): drag up or down to set the height.
-- **Paths**: *Free* (you place it), *Orbit* (circles you at the set distance), *Pass-by* (a straight line passing
-  at the set distance, like a car), *Figure 8*, *Random walk* (seeded, loops smoothly), *Drawn* (click up to 16 points;
-  drag to move, Alt-drag for height, double-click to delete; a loop or there-and-back).
-  **Speed** is in metres per second along the path, whatever its shape. **Sync** locks one trip to ½ bar … 16 bars;
-  while the song plays, the movement repeats exactly.
-- **Shape**: *Width* spreads the sound over an angle (a stereo input is spread left / right), *Focus* blurs the direction,
-  *Near-field* adds low end when the sound comes closer than 1 m.
-- **Motion / Doppler**: the lead is read from a delay line whose length follows the distance (343 m/s),
-  so moving sounds change pitch exactly as they would in air; *Doppler amount* scales this. *Air* darkens far sounds,
-  *Distance law* sets how fast the level falls (1 = natural), *Occlusion* muffles the sound as if something stood in the way.
-  A jump (transport move, path change) fades out and in instead of sweeping the pitch.
+- **Side view** (below): the height of the selection.
+- **Sound**: every source is read from a delay line whose length follows its distance (343 m/s), so moving sources change pitch
+  exactly as they would in air; *Doppler amount* scales this. *Air* darkens far sounds, *Distance law* sets how fast the level falls
+  (1 = natural), *Occlusion* muffles, *Focus* blurs the direction, *Near-field* adds low end closer than 1 m. A jump (transport move,
+  path change) fades out and in instead of sweeping the pitch.
 - **Room**: a shoe-box room around you gives six early reflections (walls, floor, ceiling) placed in space, plus a
   16-line feedback delay network for the diffuse tail, spread over every output. Presets: dry, small room, studio,
-  medium and large hall, cathedral, forest, open field.
+  medium and large hall, cathedral, forest, open field, stadium.
 
-### Swarm — crowds, flocks, insects
+### Swarm — crowds, flocks, insects, stadiums
 
 ![Swarm](screenshot-swarm.png)
 
-- Up to **256 agents** copy your sound and fly around the lead (they follow its path). Each agent has its own
-  direction, distance, Doppler pitch, air absorption, delay, detune and level.
-- **Behaviours**: Murmuration (a starling flock), Crowd, Insects, Rain, Choir set every swarm control to a starting point.
-- **Flocking** (boids): *Cohesion* (stay together), *Separation* (keep apart), *Alignment* (fly the same way),
+- Up to **256 agents** copy your sources (in turn: with 6 sources, agent 1 copies source 1, agent 7 copies source 1 again...).
+  Each agent has its own direction, distance, Doppler pitch, air absorption, delay, detune and level.
+- **Hear the sources** (off by default): with the swarm on, you hear the swarm only; tick it to hear the sources too.
+  *Swarm level* goes from -24 to +24 dB; the level is already balanced for the number of agents.
+- **Behaviours**: Murmuration (a starling flock), Crowd, Stadium, Insects, Rain, Choir set every swarm control to a starting point.
+- **Layout: Flock** — boids: *Cohesion* (stay together), *Separation* (keep apart), *Alignment* (fly the same way),
   *Wander* (free movement), *Attraction* (follow the centre), *Height* (flat layer to full 3D), *Spread* (size in metres).
-- **Variation**: *Pitch jitter* (cents), *Time spread* (each agent plays a little later), *Level spread*,
+- **Layout: Stadium** — the agents sit still on the *Tiers* (1 to 4) of an oval bowl of the chosen *Size* (40 to 400 m), all
+  around you, *On the pitch* or *In the stands*. Each voice arrives with its own delay, level and loss of highs: that spread is what
+  makes a crowd sound huge. The level is set from the nearest seats, so the bowl is not lost in distance. The *Stadium* room preset adds
+  the far stands' echo and a long, dark tail.
+- **Crowd**: the *Mass layer* adds thousands more people as a diffuse roar (96 short grains at a time from the last seconds of the
+  input, spread round the bowl); *Swell* makes the crowd rise and fall by itself (*Swell speed* in seconds); *Wave* runs a wave of
+  excitement round the stadium every 8 seconds; *Chant sync* makes a share of the crowd sing together (less detune and delay).
+  One sample of a few people shouting or clapping is enough.
+- **Variation**: *Pitch jitter* (cents), *Time spread* (each agent plays a little later, up to 2 s), *Level spread*,
   *Density* (how many agents sound at once; below 100 % they speak in short calls of *Event length*).
-- **Source**: *Live input* (each agent plays what comes in, delayed and detuned) or *Grains from input*
+- **Reads**: *Live input* (each agent plays what comes in, delayed and detuned) or *Grains from input*
   (each call picks a short piece from the last seconds).
 - Everything is seeded: the same *Seed* and settings give the same swarm, so renders repeat.
-- The level is balanced for the number of agents. *Keep lead source* also plays the original at the centre.
 
 ### Output & Safety
 
@@ -138,7 +153,7 @@ Accessibility comes first, with the same approach as Conversations, Sediments an
 - **Colour is never the only cue**: sounds below ear level are hollow, speakers below are filled, toggles show a filled square,
   slider thumbs are squares, warnings are written in words.
 - **Hints bar**: one plain sentence for the control under the mouse or keyboard focus.
-- **Full keyboard control**: Tab / Shift+Tab; arrows adjust (Shift = fine); Page Up/Down; Home/End; 1, 2, 3 = views;
+- **Full keyboard control**: Tab / Shift+Tab; arrows adjust (Shift = fine); Page Up/Down; Home/End; 1, 2, 3 = views; [ ] = sources;
   H or F1 = help; D = display; Esc closes panels. The scene: arrows = direction and distance, Page Up/Down = height.
 - **Screen readers**: every control has a title and a description; the scene describes where the sound is in words
   ("Sound 35 degrees right, 8.4 metres away, 12 degrees up").
@@ -176,7 +191,7 @@ the three views to PNG.
 
 ## CPU
 
-Measured on a slow cloud CPU, one core, 48 kHz: lead + room ≈ 7 %; 96 agents binaural ≈ 25 %;
+Measured on a slow cloud CPU, one core, 48 kHz: sources + room ≈ 7 %; 96 agents binaural ≈ 25 %; stadium (256 agents + mass layer) ≈ 30 %;
 256 agents into 7th-order Ambisonics ≈ 47 %. A desktop CPU is usually 2 to 3 times faster.
 Pitch jitter costs the most per agent (two moving read heads); *Per-agent Doppler* off and fewer agents save CPU.
 The CPU guard thins the swarm automatically when needed.
@@ -184,7 +199,7 @@ The CPU guard thins the swarm automatically when needed.
 ## Not built yet (next versions)
 
 - HRTF from SOFA files for the binaural output (v0.1 uses a head model), and a binaural monitor for every format.
-- Several lead sources, MIDI learn, preset browser.
+- MIDI learn, preset browser, linked editing of several selected sources.
 - A swarm from a folder of samples; agents with exact (non-bed) panning in Ambisonics.
 - Editing speaker positions directly in the table.
 

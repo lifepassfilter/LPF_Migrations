@@ -45,6 +45,7 @@ public:
     juce::String customName() const { return customLayoutName; }
     const Spatial::Layout* activeLayout() const { return shownLayout; }
     void applyRoomPreset (int index);
+    void applyInputMap (int mode);
     void applySwarmPreset (int index);
     void panic() { engine.panic(); }
     void setParam (const juce::String& id, float plainValue);
@@ -67,6 +68,7 @@ private:
     void refreshLayout (bool force);
 
     migr::Params params;
+    std::array<std::array<std::atomic<float>*, 12>, migr::kMaxSources> srcParam {};
     juce::ValueTree abState[2];
     int ab = 0;
     double blockSeconds = 0.01;

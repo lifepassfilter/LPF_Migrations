@@ -106,7 +106,7 @@ jobs:
           make_latest: true
           body: |
             Migrations by Life Pass Filter, listed in your host as "Migrations (Life Pass Filter)".
-            Spatialiser with drawn paths, Doppler, virtual room and a swarm / crowd generator; output from stereo and binaural to 64 channels (rings, domes, 5.1 to 9.1.6, Ambisonics up to 7th order, custom layouts).
+            Spatialiser for up to 16 inputs as 16 sources (formations, drawn paths, Doppler, virtual room) with a swarm / crowd and stadium generator; output from stereo and binaural to 64 channels (rings, domes, 5.1 to 9.1.6, Ambisonics up to 7th order, custom layouts).
             Windows: VST3 + Standalone. macOS (Apple Silicon + Intel): VST3, AU + Standalone.
             Unsigned binaries: see "Install" in the README (macOS quarantine, Windows unblock).
             Verify a download: gh attestation verify <file>.zip -R lifepassfilter/LPF_Migrations (checksums in SHA256SUMS.txt).

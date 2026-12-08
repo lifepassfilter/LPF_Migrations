@@ -9,15 +9,42 @@ inline juce::String describe (const juce::String& id)
 {
     static const std::map<juce::String, juce::String> d
     {
-        { "az",            "Direction of the sound around you. 0 is in front, positive is to the right, 180 is behind." },
-        { "el",            "Height of the sound. Positive is above you, negative below." },
-        { "dist",          "How far away the sound is, in metres. Far sounds are quieter, darker and arrive later." },
-        { "width",         "Makes the sound bigger: it spreads over this angle instead of coming from one point." },
+        { "az",            "Direction of the formation centre's path around you, when the centre is on the path. 0 is in front, positive is to the right." },
+        { "el",            "Height of the formation centre's path. Positive is above you, negative below." },
+        { "dist",          "Distance of the formation centre's path, in metres." },
+        { "srcin",         "Which input this source plays: one input, a stereo pair, or the mix of all inputs. Off frees the source." },
+        { "srclvl",        "Level of this source." },
+        { "srcmute",       "Silences this source." },
+        { "srcsolo",       "Plays only the soloed sources." },
+        { "srcfollow",     "On: the source takes its place in the formation. Off: it uses its own position and path below." },
+        { "srcoff",        "Turns this source's place in the formation around the centre, in degrees. You can also drag it in the scene." },
+        { "srcwidth",      "Makes the source bigger: it spreads over this angle (a stereo pair: left and right this far apart)." },
+        { "srcaz",         "Direction of this source when it does not follow the formation. 0 is in front, positive is to the right." },
+        { "srcel",         "Height of this source when it does not follow the formation." },
+        { "srcdist",       "Distance of this source when it does not follow the formation, in metres." },
+        { "srcpath",       "How this source moves when it does not follow the formation: placed, around you, passing by, figure 8, wandering or drawn." },
+        { "srcspeed",      "Speed of this source along its own path, in metres per second." },
+        { "formation",     "How the sources move together: a circle, a line, a grid, a random swarm, or Off (each source on its own)." },
+        { "formCentre",    "Around you: the formation is centred on you. On the path: its centre follows the path set below." },
+        { "formRadius",    "Size of the formation, in metres." },
+        { "formRotate",    "How fast the formation turns, in turns per second. Negative turns the other way." },
+        { "formSpread",    "Circle: 100 % shares the whole circle, less gathers the sources on an arc in front. Line and grid: how wide." },
+        { "formHeight",    "Tilts the formation up or down, as seen from its centre." },
+        { "formWobble",    "Adds a slow, free drift to each source's place." },
+        { "swarmLayout",   "Flock: agents fly around the formation centre. Stadium: agents sit on the tiers of a stadium around you." },
+        { "stadiumSize",   "Length of the stadium, in metres. Bigger stadiums sound wider, later and darker." },
+        { "tiers",         "How many rows of stands rise around the pitch." },
+        { "listenerPos",   "Where you are: on the pitch, in the middle, or in the stands, among the crowd." },
+        { "mass",          "Adds thousands more people as a diffuse roar, made of short pieces of the input." },
+        { "swell",         "The crowd rises and falls by itself, slowly." },
+        { "swellSec",      "How long a swell of the crowd takes, in seconds." },
+        { "wave",          "A wave of excitement runs round the stadium, once every 8 seconds." },
+        { "chant",         "Share of the crowd that sings together: less detune and delay, more unison." },
         { "focus",         "How sharp the direction is. Low focus makes the sound come from everywhere." },
         { "nearField",     "Adds low end when the sound comes closer than one metre, like a voice close to your ear." },
-        { "leadOn",        "With the swarm on: also play your sound itself at the centre of the swarm." },
-        { "leadDb",        "Level of your sound itself (the lead)." },
-        { "pathMode",      "How the sound moves: Free (you place it), around you, passing by, a figure 8, wandering, or along a path you draw." },
+        { "leadOn",        "With the swarm on: also hear the sources themselves, not only the swarm." },
+        { "leadDb",        "Level of all the sources together." },
+        { "pathMode",      "How the formation centre moves when it is on the path: placed, around you, passing by, figure 8, wandering, or drawn." },
         { "speed",         "Speed along the path, in metres per second. Faster movement gives a stronger Doppler effect." },
         { "pathSize",      "Size of the path in metres: length of a pass-by, size of the figure 8 or of the wandering area." },
         { "smoothing",     "How softly the sound follows your moves. Longer is smoother and slower." },
@@ -65,12 +92,20 @@ inline juce::String describe (const juce::String& id)
         { "fadeIn",        "Fades in over 0.3 s when the plugin starts or after a panic, so nothing pops." },
         { "cpuGuard",      "When the plugin uses more than this share of the time it has, the swarm plays fewer members until things calm down." },
         { "autoThin",      "Lets the CPU guard reduce the number of swarm members. Off: the swarm always plays every member." },
-        { "scene",         "The scene seen from above. You are in the middle, front is up. Drag to move the sound, scroll for distance, Alt-drag for height." },
+        { "scene",         "The scene seen from above. You are in the middle, front is up. Click a numbered source to select it, drag to move it, scroll for distance, Alt-drag for height." },
         { "elevation",     "The scene seen from the side. Drag up or down to set the height of the sound." },
         { "panic",         "Fades every output to silence, clears the room and the swarm, then fades back in." },
         { "meters",        "Level of each output channel." },
     };
-    auto it = d.find (id);
+    // per-source parameters ("s3lvl") share one sentence ("srclvl")
+    juce::String key = id;
+    if (id.length() > 2 && id[0] == 's' && juce::CharacterFunctions::isDigit (id[1]))
+    {
+        int k = 1;
+        while (k < id.length() && juce::CharacterFunctions::isDigit (id[k])) ++k;
+        key = "src" + id.substring (k);
+    }
+    auto it = d.find (key);
     return it != d.end() ? it->second : juce::String();
 }
 } // namespace migrui

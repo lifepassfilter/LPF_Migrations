@@ -7,31 +7,36 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     const juce::File dir = argc > 1 ? juce::File (argv[1]) : juce::File::getCurrentWorkingDirectory();
     MigrationsProcessor p;
-    p.setPlayConfigDetails (2, 64, 48000.0, 512);
+    p.setPlayConfigDetails (16, 64, 48000.0, 512);
     p.prepareToPlay (48000.0, 512);
-    auto set = [&p] (const char* id, float v) { if (auto* q = p.apvts.getParameter (id)) q->setValueNotifyingHost (q->convertTo0to1 (v)); };
-    set ("output", 18); set ("pathMode", 2); set ("az", 60); set ("dist", 4); set ("pathSize", 18); set ("speed", 14);
-    set ("swarmOn", 1); set ("agents", 96); set ("spread", 6);
+    auto set = [&p] (const juce::String& id, float v) { if (auto* q = p.apvts.getParameter (id)) q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+    const bool stadium = argc > 2 && juce::String (argv[2]) == "stadium";
+    set ("output", 15);                   // 7.1.4
+    set ("formRadius", 7); set ("formRotate", 0.08f);
+    set ("s4follow", 0); set ("s4path", 2); set ("s4az", 60); set ("s4dist", 5); set ("s4speed", 14); set ("pathSize", 18);
+    if (stadium) { p.applySwarmPreset (2); }
     juce::MessageManager::getInstance()->runDispatchLoopUntil (300);   // the layout gets built on the message thread
     juce::AudioBuffer<float> buf (64, 512);
     juce::MidiBuffer midi;
-    for (int b = 0; b < 300; ++b)
+    for (int b = 0; b < 500; ++b)
     {
         buf.clear();
-        for (int i = 0; i < 512; ++i) { const float s = 0.2f * std::sin ((float) (b * 512 + i) * 0.05f); buf.setSample (0, i, s); buf.setSample (1, i, s); }
+        for (int c = 0; c < 6; ++c)
+            for (int i = 0; i < 512; ++i) buf.setSample (c, i, 0.2f * std::sin ((float) (b * 512 + i) * (0.03f + 0.01f * (float) c)));
         p.processBlock (buf, midi);
     }
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     auto* me = dynamic_cast<migrui::MigrationsEditor*> (ed.get());
     const char* names[] = { "screenshot-scene.png", "screenshot-swarm.png", "screenshot-output.png" };
-    for (int t = 0; t < 3; ++t)
+    const int first = stadium ? 1 : 0, last = stadium ? 1 : 2;
+    for (int t = first; t <= last; ++t)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
         me->closePanels();
         me->showTab (t);
         juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
-        auto f = dir.getChildFile (names[t]);
+        auto f = dir.getChildFile (stadium ? juce::String ("screenshot-stadium.png") : juce::String (names[t]));
         f.deleteFile();
         juce::FileOutputStream out (f);
         juce::PNGImageFormat png;
