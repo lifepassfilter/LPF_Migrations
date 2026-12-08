@@ -407,6 +407,33 @@ int main (int argc, char** argv)
         auto r3 = render (p, layouts[1].get(), src, sr, 2);
         const float noMass = juce::Decibels::gainToDecibels (rms (r3.out, 0, (int) (2 * sr), (int) (3 * sr)));
         check (level > noMass + 1.0f, "Mass layer adds " + juce::String (level - noMass, 1) + " dB of crowd");
+
+        // the mass alone, from a source that is mostly silence (0.3 s of sound every 1.5 s): the roar
+        // must stay continuous (reads skip silences) and smooth (long crossfades, no grain flutter)
+        migr::Params m = p;
+        m.agents = 1; m.mass = 1.0f; m.swell = 0.0f; m.wave = 0.0f; m.revDb = -60.0f; m.reflDb = -60.0f;
+        juce::AudioBuffer<float> sparse (1, (int) (8.0 * sr));
+        sparse.clear();
+        juce::Random rnd (7);
+        for (int i = 0; i < sparse.getNumSamples(); ++i)
+            if (std::fmod ((double) i / sr, 1.5) < 0.3) sparse.setSample (0, i, (rnd.nextFloat() * 2.0f - 1.0f) * 0.3f);
+        auto rm = render (m, layouts[1].get(), sparse, sr, 2);
+        const int win = (int) (0.01 * sr), from = (int) (3 * sr), to = (int) (8 * sr);
+        std::vector<float> env;
+        for (int s0 = from; s0 + win <= to; s0 += win) env.push_back (juce::Decibels::gainToDecibels (rms (rm.out, 0, s0, win), -120.0f));
+        float mean = 0; for (auto v : env) mean += v; mean /= (float) env.size();
+        int holes = 0; float rough = 0;
+        for (size_t k = 0; k < env.size(); ++k)
+        {
+            if (env[k] < mean - 20.0f) ++holes;
+            if (k > 0) rough += std::abs (env[k] - env[k - 1]);
+        }
+        rough /= (float) (env.size() - 1);
+        const float holePct = 100.0f * (float) holes / (float) env.size();
+        check (finite (rm.out) && holePct < 1.0f && rough < 1.2f,
+               "Mass from a mostly silent source: " + juce::String (holePct, 1) + " % of 10 ms windows in a hole, envelope roughness "
+               + juce::String (rough, 2) + " dB per 10 ms");
+        write (rm.out, sr, "migrations_mass_sparse_binaural.wav");
     }
 
     std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures, failures == 1 ? "" : "s");

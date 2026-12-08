@@ -89,15 +89,17 @@ The *Output & Safety* view tells you how many channels the format needs and warn
   around you, *On the pitch* or *In the stands*. Each voice arrives with its own delay, level and loss of highs: that spread is what
   makes a crowd sound huge. The level is set from the nearest seats, so the bowl is not lost in distance. The *Stadium* room preset adds
   the far stands' echo and a long, dark tail.
-- **Crowd**: the *Mass layer* adds thousands more people as a diffuse roar (96 short grains at a time from the last seconds of the
-  input, spread round the bowl); *Swell* makes the crowd rise and fall by itself (*Swell speed* in seconds); *Wave* runs a wave of
+- **Crowd**: the *Mass layer* adds thousands more people as a diffuse roar (32 streams placed round the bowl, each reading long,
+  overlapping passages of 0.5 to 2 s from the last seconds of the input, only where it has sound, each with its own fixed detune); *Swell* makes the crowd rise and fall by itself (*Swell speed* in seconds); *Wave* runs a wave of
   excitement round the stadium every 8 seconds; *Chant sync* makes a share of the crowd sing together (less detune and delay).
   One sample of a few people shouting or clapping is enough.
 - **Variation**: *Pitch jitter* (cents), *Time spread* (each agent plays a little later, up to 2 s), *Level spread*,
   *Density* (how many agents sound at once; below 100 % they speak in short calls of *Event length*).
-- **Reads**: *Live input* (each agent plays what comes in, delayed and detuned) or *Grains from input*
-  (each call picks a short piece from the last seconds).
-- Everything is seeded: the same *Seed* and settings give the same swarm, so renders repeat.
+- **Agents**: *Hear the sources* plays the sources themselves on top of the swarm; *Sources level* is their volume
+  (it does not change the swarm).
+- **Reading**: *Voices read* says how each voice reads your sources: *Live (same words)* — everyone plays what comes in,
+  delayed and detuned — or *Grains (different words)* — each call picks another moment of the last seconds (the crowd mode).
+  *Seed* fixes the random draw (places, delays, detunes, who speaks when): the same seed and settings give the same swarm, so renders repeat.
 
 ### Output & Safety
 

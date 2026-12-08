@@ -31,7 +31,8 @@ constexpr int   kMaxPathPoints = 16;
 constexpr int   kRevLines      = 16;
 constexpr int   kBedPoints     = 50;      // internal sphere the swarm is panned onto for Ambisonics
 constexpr int   kMassStreams   = 32;
-constexpr int   kMassGrains    = 3;
+constexpr int   kMassGrains    = 2;       // two long reads per stream, always overlapping
+constexpr int   kLevBlock      = 256;     // level history resolution, samples
 constexpr int   kLookahead     = 64;      // safety limiter look-ahead (reported as latency)
 constexpr float kSoundSpeed    = 343.0f;
 constexpr float kHistorySec    = 4.0f;
@@ -42,7 +43,7 @@ inline juce::StringArray pathModeNames()    { return { "Free", "Orbit", "Pass-by
 inline juce::StringArray syncNames()        { return { "1/2 bar", "1 bar", "2 bars", "4 bars", "8 bars", "16 bars" }; }
 inline float syncBars (int i)               { static const float b[] = { 0.5f, 1, 2, 4, 8, 16 }; return b[juce::jlimit (0, 5, i)]; }
 enum SwarmSource { SrcLive, SrcGrains };
-inline juce::StringArray swarmSourceNames() { return { "Live input", "Grains from input" }; }
+inline juce::StringArray swarmSourceNames() { return { "Live (same words)", "Grains (different words)" }; }
 enum Formation { FormCircle, FormLine, FormGrid, FormRandom, FormOff, numFormations };
 inline juce::StringArray formationNames()   { return { "Circle", "Line", "Grid", "Random swarm", "Off" }; }
 inline juce::StringArray centreNames()      { return { "Around you", "On the path" }; }
@@ -174,6 +175,9 @@ public:
         sr = sampleRate;
         histLen = juce::nextPowerOfTwo ((int) (kHistorySec * sr) + 4096);
         for (auto& h : hist) h.assign ((size_t) histLen, 0.0f);
+        levLen = histLen / kLevBlock;
+        for (auto& l : levHist) l.assign ((size_t) levLen, 0.0f);
+        levAcc.fill (0.0f);
         roomLen = juce::nextPowerOfTwo ((int) (0.9 * sr) + 64);
         roomLine.assign ((size_t) roomLen, 0.0f);
         revLen = juce::nextPowerOfTwo ((int) (0.5 * sr) + 64);
@@ -428,13 +432,15 @@ private:
         int   evPos = 0;
     };
 
-    struct MassGrain { float start = 0, len = 1, pos = 1, rate = 1; int ch = kMixChannel; };
+    struct MassGrain { float start = 0, len = 1, pos = 1; int ch = kMixChannel; };
     struct MassStream
     {
         std::array<MassGrain, kMassGrains> g;
         Spatial::SparseGains s0, s1;
         int hint = -1;
         float g0 = 0, g1 = 0, lpA = 0.5f, lp = 0, angle = 0;
+        float rate = 1.0f;          // fixed detune of this stream: one more person, not a warble
+        float hpA = 0.0f, hp = 0.0f;
     };
 
     //==========================================================================
@@ -457,6 +463,7 @@ private:
         for (auto& a : agent) a = Agent();
         for (auto& s : source) s = Source();
         for (auto& m : mass) m = MassStream();
+        massPrimed.fill (false);
         inputSeen.fill (false);
         agentsSeeded = -1;
         ctrlPos = 0;
@@ -1066,8 +1073,10 @@ private:
         if (! massActive && ! massFading) return;
         const bool stadium = P.swarmLayout == LayoutStadium;
         const float distRef = stadium ? juce::jmax (1.0f, stadiumNear) : 1.0f;
-        const float base = P.mass * juce::Decibels::decibelsToGain (P.swarmDb) * swellGain() * 2.0f
-                         / std::sqrt ((float) (kMassStreams * kMassGrains) * 0.36f);
+        // sin windows on two reads half a length apart: constant power per stream
+        const float base = P.mass * juce::Decibels::decibelsToGain (P.swarmDb) * swellGain() * 1.6f
+                         / std::sqrt ((float) kMassStreams);
+        const float jitter = juce::jlimit (12.0f, 45.0f, P.pitchJitter);
         float peak = 0.0f;
         for (int m = 0; m < kMassStreams; ++m)
         {
@@ -1090,7 +1099,11 @@ private:
             d = juce::jmax (1.0f, d);
             ms.g0 = ms.g1;
             ms.g1 = massActive ? base * std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw * 0.7f) * (stadium ? waveGain (ms.angle) : 1.0f) : 0.0f;
-            ms.lpA = onePole (juce::jmin (9000.0f, 20000.0f / (1.0f + d / 25.0f)));
+            // softer and a little different on every stream, so they melt together
+            const float h = hash01 (P.seed, m, 73);
+            ms.lpA = onePole (juce::jmin (7000.0f, 16000.0f / (1.0f + d / 25.0f)) * (0.75f + 0.5f * h));
+            ms.hpA = onePole (60.0f + 140.0f * hash01 (P.seed, m, 74));
+            ms.rate = std::pow (2.0f, (hash01 (P.seed, m, 75) * 2.0f - 1.0f) * jitter / 1200.0f);
             ms.s0 = ms.s1;
             if (layout != nullptr)
             {
@@ -1103,16 +1116,42 @@ private:
         massFading = peak > 0.0f;
     }
 
-    void restartGrain (MassGrain& g)
+    // mean peak level of the history between two delays (samples behind the write head)
+    float levelBetween (int ch, float dNear, float dFar) const
     {
-        g.len = (0.025f + 0.07f * rand01()) * (float) sr;
+        if (levLen <= 0) return 0.0f;
+        const int bNow = histW / kLevBlock;
+        const int b0 = (int) (juce::jmax (0.0f, dNear) / kLevBlock) + 1, b1 = juce::jmax (b0, (int) (dFar / kLevBlock));
+        const int step = juce::jmax (1, (b1 - b0) / 6);
+        float sum = 0.0f; int n = 0;
+        for (int b = b0; b <= b1; b += step, ++n)
+            sum += levHist[(size_t) ch][(size_t) ((bNow - b + levLen) % levLen)];
+        return n > 0 ? sum / (float) n : 0.0f;
+    }
+
+    // a long read (0.5 to 2 s) taken in a passage that has level, never in a silence
+    static float fastSinPi (float x) noexcept      // sin (pi x) for x in [0, 1], parabolic approximation
+    {
+        const float y = 4.0f * x * (1.0f - x);
+        return y * (0.775f + 0.225f * y);
+    }
+
+    void restartGrain (MassGrain& g, float rate, float wantedLen)
+    {
+        g.len = juce::jlimit (0.5f, 2.0f, wantedLen > 0.0f ? wantedLen / (float) sr : 0.5f + 1.5f * rand01()) * (float) sr;
         g.pos = 0.0f;
-        const float jitter = juce::jmax (P.pitchJitter, 80.0f);
-        g.rate = std::pow (2.0f, (rand01() * 2.0f - 1.0f) * jitter / 1200.0f);
-        const float margin = std::abs (1.0f - g.rate) * g.len + 64.0f;
-        const float window = juce::jmin ((float) histLen - 8192.0f - margin, juce::jmax (0.3f, P.timeSpreadMs * 0.001f + 0.5f) * (float) sr);
-        g.start = margin + rand01() * juce::jmax (1.0f, window);
-        g.ch = feed[(size_t) (nextRandom() % (uint32_t) feedCount)];
+        const float margin = std::abs (1.0f - rate) * g.len + 64.0f;
+        const float maxStart = (float) histLen - 8192.0f - margin;
+        const float window = juce::jmin (maxStart, juce::jmax (1.0f, P.timeSpreadMs * 0.001f + 2.0f) * (float) sr);
+        float bestLev = -1.0f;
+        for (int t = 0; t < 6; ++t)
+        {
+            const int ch = feed[(size_t) (nextRandom() % (uint32_t) feedCount)];
+            const float st = margin + rand01() * juce::jmax (1.0f, window - margin);
+            // what this read will play: from st behind the head, the following len samples
+            const float lev = levelBetween (ch, st - g.len, st);
+            if (lev > bestLev) { bestLev = lev; g.start = st; g.ch = ch; }
+        }
     }
 
     //==========================================================================
@@ -1177,9 +1216,16 @@ private:
                 x = juce::jlimit (-16.0f, 16.0f, x);
                 if (x != 0.0f && ! inputSeen[(size_t) c] && std::abs (x) > 1e-6f) { inputSeen[(size_t) c] = true; viewInputSeen[(size_t) c].store (true); }
                 hist[(size_t) c][(size_t) histW] = x;
+                levAcc[(size_t) c] = juce::jmax (levAcc[(size_t) c], std::abs (x));
                 mix += x;
             }
             hist[kMixChannel][(size_t) histW] = mix * mixGain;
+            levAcc[kMixChannel] = juce::jmax (levAcc[kMixChannel], std::abs (mix * mixGain));
+            if ((histW & (kLevBlock - 1)) == kLevBlock - 1)
+            {
+                const int b = histW / kLevBlock;
+                for (int c = 0; c < kHistChannels; ++c) { levHist[(size_t) c][(size_t) b] = levAcc[(size_t) c]; levAcc[(size_t) c] = 0.0f; }
+            }
             const float a = (float) (ctrlPos + i + 1) / (float) kCtrl;     // position inside the control step
             float roomSend = 0.0f, lfeSum = 0.0f;
 
@@ -1294,17 +1340,28 @@ private:
                     const float gm = ms.g0 + (ms.g1 - ms.g0) * a;
                     if (gm <= 0.0f) continue;
                     float x = 0.0f;
-                    for (auto& g : ms.g)
+                    for (size_t k = 0; k < ms.g.size(); ++k)
                     {
-                        if (g.pos >= g.len) restartGrain (g);
+                        auto& g = ms.g[k];
+                        if (g.pos >= g.len)
+                        {
+                            // the new read peaks when the other one ends, so their sin fades
+                            // interleave and the stream never dips (a little drift keeps it alive)
+                            const auto& o = ms.g[1 - k];
+                            const float wanted = massPrimed[(size_t) m] ? 2.0f * (o.len - o.pos) * (0.85f + 0.3f * rand01()) : 0.0f;
+                            restartGrain (g, ms.rate, wanted);
+                            if (! massPrimed[(size_t) m] && k == 1) g.pos = 0.5f * g.len;
+                        }
                         const float ph = g.pos / g.len;
-                        const float w = 4.0f * ph * (1.0f - ph);
-                        const float rd = g.start + (1.0f - g.rate) * g.pos;
-                        x += w * w * readHistLinear (g.ch, juce::jlimit (1.0f, maxDelay, rd));
+                        const float w = fastSinPi (ph);
+                        const float rd = g.start + (1.0f - ms.rate) * g.pos;
+                        x += w * readHist (g.ch, juce::jlimit (1.0f, maxDelay, rd));
                         g.pos += 1.0f;
                     }
+                    massPrimed[(size_t) m] = true;
                     ms.lp += (x - ms.lp) * ms.lpA;
-                    const float y = ms.lp * gm;
+                    ms.hp += (ms.lp - ms.hp) * ms.hpA;
+                    const float y = (ms.lp - ms.hp) * gm;
                     const float y0 = y * (1.0f - a), y1 = y * a;
                     if (ambi)
                     {
@@ -1598,6 +1655,10 @@ private:
     // history of the inputs (16) and of their mix, read by sources, agents, mass and Doppler
     std::array<std::vector<float>, kHistChannels> hist;
     int histLen = 0, histW = 0;
+    // peak level of the history per block of kLevBlock samples: the mass skips silences
+    std::array<std::vector<float>, kHistChannels> levHist;
+    std::array<float, kHistChannels> levAcc {};
+    int levLen = 0;
     std::array<bool, kMaxInputs> inputSeen {};
 
     // paths
@@ -1644,6 +1705,7 @@ private:
     // mass
     std::array<MassStream, kMassStreams> mass;
     bool massActive = false, massFading = false;
+    std::array<bool, kMassStreams> massPrimed {};
     uint32_t rng = 0x12345678u;
 
     // binaural head model

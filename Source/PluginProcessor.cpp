@@ -128,7 +128,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APF (pid ("levelSpread"), "Level Spread", NR (0.0f, 24.0f, 0.1f), 6.0f, unit ("dB", 1)));
     add (new APF (pid ("density"), "Density", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     add (new APF (pid ("grainMs"), "Event Length", skewed (10.0f, 1000.0f, 150.0f, 0.1f), 180.0f, unit ("ms", 0)));
-    add (new APC (pid ("swarmSource"), "Swarm Source", swarmSourceNames(), SrcLive));
+    add (new APC (pid ("swarmSource"), "Voices Read", swarmSourceNames(), SrcLive));
     add (new APB (pid ("agentDoppler"), "Per-agent Doppler", true));
     add (new API (pid ("seed"), "Seed", 1, 999, 1));
     add (new APF (pid ("swarmDb"), "Swarm Level", NR (-24.0f, 24.0f, 0.1f), 0.0f, decibels()));

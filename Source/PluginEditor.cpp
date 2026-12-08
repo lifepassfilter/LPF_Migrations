@@ -1459,6 +1459,7 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
         flow->add (*leadOnT); flow->add (*agentDopT);
         swarmRight->add (*flow, kRowH);
     }
+    swarmRight->add (row ("leadDb", "Sources level"), kRowH);
     swarmRight->heading ("STADIUM");
     swarmRight->add (row ("stadiumSize", "Size"), kRowH); swarmRight->add (row ("tiers"), kRowH);
     listenerC = std::make_unique<ChoiceRow> (ctx, "listenerPos", "Listener");
@@ -1470,10 +1471,10 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     for (auto id : { "cohesion", "separation", "alignment", "wander", "attract", "height" }) swarmRight->add (row (id), kRowH);
     swarmRight->heading ("VARIATION");
     for (auto id : { "pitchJitter", "timeSpread", "levelSpread", "density", "grainMs" }) swarmRight->add (row (id), kRowH);
-    swarmRight->heading ("SOURCE");
-    sourceC = std::make_unique<ChoiceRow> (ctx, "swarmSource", "Reads");
+    swarmRight->heading ("READING");
+    sourceC = std::make_unique<ChoiceRow> (ctx, "swarmSource", "Voices read");
     swarmRight->add (*sourceC, kRowH);
-    swarmRight->add (row ("seed"), kRowH); swarmRight->add (row ("leadDb", "Sources level"), kRowH);
+    swarmRight->add (row ("seed"), kRowH);
     swarmViewport.setViewedComponent (swarmRight.get(), false);
     swarmViewport.setScrollBarsShown (true, false);
     swarmViewport.setScrollBarThickness (8);
