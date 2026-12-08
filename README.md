@@ -11,7 +11,7 @@ In your host it appears as **Migrations (Life Pass Filter)**.
 
 ![Scene](screenshot-scene.png)
 
-Version 0.2: **up to 16 inputs as 16 sources**, moving together in a formation or each on its own path, and a **stadium crowd** mode. See *Not built yet* at the end.
+Version 0.3: **up to 16 inputs as 16 sources**, moving together in a formation or each on its own path; a swarm that **follows its sources**, mixed or **one swarm per source**; and a **stadium crowd** mode. See *Not built yet* at the end.
 
 ## Download
 
@@ -78,13 +78,21 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 
 ![Swarm](screenshot-swarm.png)
 
-- Up to **256 agents** copy your sources (in turn: with 6 sources, agent 1 copies source 1, agent 7 copies source 1 again...).
-  Each agent has its own direction, distance, Doppler pitch, air absorption, delay, detune and level.
+- Up to **256 agents** copy your sources. Each agent has its own direction, distance, Doppler pitch, air absorption, delay,
+  detune and level, and is drawn in the colour of the source it copies.
+- **Swarm: Mixed or Per source**
+  - *Mixed* (default): one flock shared by all the sources. It goes where the sources go (its centre is the middle of the playing
+    sources) and each voice leans towards the source it copies, so a moving source pulls its voices with it.
+  - *Per source*: each source has its own swarm round it, following it, reading only its own input, flocking only with its own voices.
+    In a stadium, each source fills its own part of the stands (source 1 on the left), for example home and away supporters.
+  - *Per source* rows (one per playing source): *voices* (the source's share of the agents, in both modes) and *level*
+    (its voices' level in the swarm).
 - **Hear the sources** (off by default): with the swarm on, you hear the swarm only; tick it to hear the sources too.
   *Swarm level* goes from -24 to +24 dB; the level is already balanced for the number of agents.
+- The panel shows only what applies: *Flocking* for a flock, *Stadium* and *Crowd* for a stadium.
 - **Behaviours**: Murmuration (a starling flock), Crowd, Stadium, Insects, Rain, Choir set every swarm control to a starting point.
 - **Layout: Flock** — boids: *Cohesion* (stay together), *Separation* (keep apart), *Alignment* (fly the same way),
-  *Wander* (free movement), *Attraction* (follow the centre), *Height* (flat layer to full 3D), *Spread* (size in metres).
+  *Wander* (free movement), *Attraction* (follow the sources), *Height* (flat layer to full 3D), *Spread* (size in metres).
 - **Layout: Stadium** — the agents sit still on the *Tiers* (1 to 4) of an oval bowl of the chosen *Size* (40 to 400 m), all
   around you, *On the pitch* or *In the stands*. Each voice arrives with its own delay, level and loss of highs: that spread is what
   makes a crowd sound huge. The level is set from the nearest seats, so the bowl is not lost in distance; *In the stands*, it is matched so the whole crowd keeps the same level as from the pitch. The *Stadium* room preset adds

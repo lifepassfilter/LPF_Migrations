@@ -68,7 +68,7 @@ private:
     void refreshLayout (bool force);
 
     migr::Params params;
-    std::array<std::array<std::atomic<float>*, 12>, migr::kMaxSources> srcParam {};
+    std::array<std::array<std::atomic<float>*, 14>, migr::kMaxSources> srcParam {};
     juce::ValueTree abState[2];
     int ab = 0;
     double blockSeconds = 0.01;

@@ -383,6 +383,70 @@ Colour sourceColour (int i, const Theme& t)
 
 static String srcId (int i, const char* field) { return "s" + String (i + 1) + field; }
 
+//==============================================================================
+PerSourceRow::PerSourceRow (Ctx& c, int source) : ctx (c), src (source)
+{
+    auto* in = paramOf (c, srcId (src, "in"));
+    name.setText (in ? in->getCurrentValueAsText() : String(), dontSendNotification);
+    name.setFont (c.settings.body (13.0f));
+    name.setInterceptsMouseClicks (false, false);
+    name.setBorderSize ({ 0, 26, 0, 0 });
+    for (auto* l : { &shareV, &levelV })
+    {
+        l->setFont (c.settings.mono (12.0f));
+        l->setJustificationType (Justification::centredRight);
+        l->setInterceptsMouseClicks (false, false);
+    }
+    auto setup = [this, &c] (ParamSlider& sl, const String& id, const String& title, juce::RangedAudioParameter*& p,
+                             std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment>& a)
+    {
+        p = paramOf (c, id);
+        sl.setSliderStyle (Slider::LinearHorizontal);
+        sl.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+        sl.setWantsKeyboardFocus (true);
+        sl.setTitle (title);
+        sl.setDescription (describe (id));
+        sl.setHelpText (describe (id));
+        sl.onHint = [this, id, title] { ctx.hint (title + ": " + describe (id)); };
+        a = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (c.proc.apvts, id, sl);
+        if (p != nullptr) { sl.defaultValue = p->convertFrom0to1 (p->getDefaultValue()); sl.setDoubleClickReturnValue (true, sl.defaultValue); }
+        sl.onValueChange = [this] { refresh(); };
+        addAndMakeVisible (sl);
+    };
+    setup (share, srcId (src, "swShare"), "Source " + String (src + 1) + " swarm share", shareP, shareA);
+    setup (level, srcId (src, "swDb"), "Source " + String (src + 1) + " swarm level", levelP, levelA);
+    for (auto* l : { &name, &shareV, &levelV }) addAndMakeVisible (l);
+    refresh();
+}
+
+void PerSourceRow::refresh()
+{
+    if (shareP) shareV.setText (shareP->getText (shareP->convertTo0to1 ((float) share.getValue()), 12), dontSendNotification);
+    if (levelP) levelV.setText (levelP->getText (levelP->convertTo0to1 ((float) level.getValue()), 12), dontSendNotification);
+}
+
+void PerSourceRow::resized()
+{
+    auto r = getLocalBounds();
+    name.setBounds (r.removeFromLeft (96));
+    const int half = r.getWidth() / 2;
+    auto a = r.removeFromLeft (half), b = r;
+    shareV.setBounds (a.removeFromRight (44)); share.setBounds (a.reduced (4, 0));
+    levelV.setBounds (b.removeFromRight (66)); level.setBounds (b.reduced (4, 0));
+}
+
+void PerSourceRow::paint (Graphics& g)
+{
+    const auto& t = ctx.lnf.theme();
+    for (auto* l : { &name, &shareV, &levelV }) l->setColour (Label::textColourId, t.text);
+    const auto badge = Rectangle<float> (18, 18).withCentre ({ 10.0f, getHeight() * 0.5f });
+    g.setColour (sourceColour (src, t));
+    g.fillEllipse (badge);
+    g.setColour (t.light ? Colours::white : t.bg);
+    g.setFont (ctx.settings.mono (11.0f).boldened());
+    g.drawText (String (src + 1), badge, Justification::centred);
+}
+
 static bool sourceFollows (Ctx& c, int i)
 {
     auto& a = c.proc.apvts;
@@ -811,24 +875,41 @@ void SceneView::paint (Graphics& g)
     // swarm
     if (prm.swarmOn)
     {
-        g.setColour (t.space.withAlpha (prm.swarmLayout == migr::LayoutStadium ? 0.7f : 1.0f));
+        // each agent in the colour of the source it copies: you see which voices follow which source
+        const float alpha = prm.swarmLayout == migr::LayoutStadium ? 0.7f : 0.95f;
         const float dot = prm.swarmLayout == migr::LayoutStadium ? 3.5f : 4.5f;
         for (int k = 0; k < migr::kMaxAgents; ++k)
         {
             if (! e.viewAgentOn[(size_t) k].load()) continue;
             auto s = toScreen (e.viewAgent[(size_t) k][0].load(), e.viewAgent[(size_t) k][1].load());
             if (! r.expanded (6).contains (s)) continue;
+            const int src = e.viewAgentSrc[(size_t) k].load();
+            g.setColour ((src >= 0 ? sourceColour (src, t) : t.space).withAlpha (alpha));
             g.fillEllipse (Rectangle<float> (dot, dot).withCentre (s));
         }
         if (prm.swarmLayout == migr::LayoutFlock)
         {
-            auto ac = toScreen (e.viewAX.load(), e.viewAY.load());
-            g.setColour (t.space.withAlpha (0.6f));
+            // the area each swarm keeps to: one ring round each source (per source), or round the
+            // middle of the sources (mixed)
             const float sp = prm.spread / range * rad;
-            Path ring; ring.addEllipse (Rectangle<float> (sp * 2, sp * 2).withCentre (ac));
-            Path dr; const float d2[] = { 4.0f, 6.0f };
-            PathStrokeType (1.0f).createDashedStroke (dr, ring, d2, 2);
-            g.fillPath (dr);
+            const float d2[] = { 4.0f, 6.0f };
+            auto ringAt = [&] (Point<float> ac, Colour col)
+            {
+                g.setColour (col.withAlpha (0.55f));
+                Path ring; ring.addEllipse (Rectangle<float> (sp * 2, sp * 2).withCentre (ac));
+                Path dr;
+                PathStrokeType (1.0f).createDashedStroke (dr, ring, d2, 2);
+                g.fillPath (dr);
+            };
+            bool any = false;
+            if (prm.swarmMode == migr::SwarmPerSource)
+                for (int i = 0; i < migr::kMaxSources; ++i)
+                    if (e.viewSrcOn[(size_t) i].load())
+                    {
+                        any = true;
+                        ringAt (toScreen (e.viewSrc[(size_t) i][0].load(), e.viewSrc[(size_t) i][1].load()), sourceColour (i, t));
+                    }
+            if (! any) ringAt (toScreen (e.viewAX.load(), e.viewAY.load()), t.space);
         }
     }
 
@@ -1448,33 +1529,18 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     }
     swarmRight = std::make_unique<Stack> (ctx);
     swarmOnT = std::make_unique<ToggleRow> (ctx, "swarmOn", "Swarm on");
-    layoutC = std::make_unique<ChoiceRow> (ctx, "swarmLayout", "Layout", 0);
-    swarmRight->heading ("AGENTS", swarmOnT.get());
-    swarmRight->add (*layoutC, 30);
-    swarmRight->add (row ("agents", "Count"), kRowH); swarmRight->add (row ("swarmDb", "Swarm level"), kRowH);
-    {
-        auto* flow = new Flow(); owned.add (flow);
-        leadOnT = std::make_unique<ToggleRow> (ctx, "leadOn", "Hear the sources");
-        agentDopT = std::make_unique<ToggleRow> (ctx, "agentDoppler", "Per-agent Doppler");
-        flow->add (*leadOnT); flow->add (*agentDopT);
-        swarmRight->add (*flow, kRowH);
-    }
-    swarmRight->add (row ("leadDb", "Sources level"), kRowH);
-    swarmRight->heading ("STADIUM");
-    swarmRight->add (row ("stadiumSize", "Size"), kRowH); swarmRight->add (row ("tiers"), kRowH);
+    layoutC = std::make_unique<ChoiceRow> (ctx, "swarmLayout", "Layout");
+    modeC = std::make_unique<ChoiceRow> (ctx, "swarmMode", "Swarm");
+    leadOnT = std::make_unique<ToggleRow> (ctx, "leadOn", "Hear the sources");
+    agentDopT = std::make_unique<ToggleRow> (ctx, "agentDoppler", "Per-agent Doppler");
     listenerC = std::make_unique<ChoiceRow> (ctx, "listenerPos", "Listener");
-    swarmRight->add (*listenerC, kRowH);
-    swarmRight->heading ("CROWD");
-    for (auto id : { "mass", "swell", "swellSec", "wave", "chant" }) swarmRight->add (row (id), kRowH);
-    swarmRight->heading ("FLOCKING");
-    swarmRight->add (row ("spread"), kRowH); swarmRight->add (row ("swarmSpeed", "Speed"), kRowH);
-    for (auto id : { "cohesion", "separation", "alignment", "wander", "attract", "height" }) swarmRight->add (row (id), kRowH);
-    swarmRight->heading ("VARIATION");
-    for (auto id : { "pitchJitter", "timeSpread", "levelSpread", "density", "grainMs" }) swarmRight->add (row (id), kRowH);
-    swarmRight->heading ("READING");
     sourceC = std::make_unique<ChoiceRow> (ctx, "swarmSource", "Voices read");
-    swarmRight->add (*sourceC, kRowH);
-    swarmRight->add (row ("seed"), kRowH);
+    perSourceCaption.setText ("voices          level", dontSendNotification);
+    perSourceCaption.setJustificationType (Justification::centredRight);
+    perSourceCaption.setFont (settings.body (12.0f));
+    noSourceNote.setText ("No source is playing yet: the swarm reads the mix of the inputs.", dontSendNotification);
+    noSourceNote.setFont (settings.body (12.5f));
+    rebuildSwarmRight();
     swarmViewport.setViewedComponent (swarmRight.get(), false);
     swarmViewport.setScrollBarsShown (true, false);
     swarmViewport.setScrollBarThickness (8);
@@ -1650,6 +1716,75 @@ void Content::rebuildSceneRight()
     st.repaint();
 }
 
+int64_t Content::computeSwarmPanelKey() const
+{
+    auto& a = proc.apvts;
+    int64_t key = (int64_t) a.getRawParameterValue ("swarmLayout")->load() * 2 + (int64_t) a.getRawParameterValue ("swarmMode")->load();
+    for (int i = 0; i < migr::kMaxSources; ++i)
+        if (proc.engine.viewSrcOn[(size_t) i].load()) key |= (int64_t) 1 << (8 + i);
+    return key;
+}
+
+// The swarm panel shows only what applies: flocking for a flock, stands and crowd for a stadium,
+// and one row per playing source.
+void Content::rebuildSwarmRight()
+{
+    swarmPanelKey = computeSwarmPanelKey();
+    auto& st = *swarmRight;
+    st.clear();
+    swarmOwned.clear();
+    auto R = [this] (const String& id, const String& label = {}) -> SliderRow&
+    {
+        return *static_cast<SliderRow*> (swarmOwned.add (new SliderRow (ctx, id, label)));
+    };
+    const bool stadium = (int) proc.apvts.getRawParameterValue ("swarmLayout")->load() == migr::LayoutStadium;
+
+    st.heading ("SWARM", swarmOnT.get());
+    st.add (*layoutC, kRowH); st.add (*modeC, kRowH);
+    st.add (R ("agents", "Count"), kRowH); st.add (R ("swarmDb", "Swarm level"), kRowH);
+    {
+        auto* flow = new Flow(); swarmOwned.add (flow);
+        flow->add (*leadOnT); flow->add (*agentDopT);
+        st.add (*flow, kRowH);
+    }
+    st.add (R ("leadDb", "Sources level"), kRowH);
+
+    st.heading (stadium ? "PER SOURCE  (sector of the stands)" : "PER SOURCE", &perSourceCaption);
+    int shown = 0;
+    for (int i = 0; i < migr::kMaxSources; ++i)
+        if (proc.engine.viewSrcOn[(size_t) i].load())
+        {
+            st.add (*swarmOwned.add (new PerSourceRow (ctx, i)), kRowH);
+            ++shown;
+        }
+    if (shown == 0) st.add (noSourceNote, kRowH);
+
+    if (stadium)
+    {
+        st.heading ("STADIUM");
+        st.add (R ("stadiumSize", "Size"), kRowH); st.add (R ("tiers"), kRowH);
+        st.add (*listenerC, kRowH);
+        st.heading ("CROWD");
+        for (auto id : { "mass", "swell", "swellSec", "wave", "chant" }) st.add (R (id), kRowH);
+        st.heading ("VARIATION");
+        for (auto id : { "pitchJitter", "timeSpread", "levelSpread", "density", "grainMs" }) st.add (R (id), kRowH);
+    }
+    else
+    {
+        st.heading ("FLOCKING");
+        st.add (R ("spread"), kRowH); st.add (R ("swarmSpeed", "Speed"), kRowH);
+        for (auto id : { "cohesion", "separation", "alignment", "wander", "attract", "height" }) st.add (R (id), kRowH);
+        st.heading ("VARIATION");
+        for (auto id : { "mass", "swell", "swellSec", "pitchJitter", "timeSpread", "levelSpread", "density", "grainMs" }) st.add (R (id), kRowH);
+    }
+    st.heading ("READING");
+    st.add (*sourceC, kRowH);
+    st.add (R ("seed"), kRowH);
+    if (swarmViewport.getWidth() > 0) st.setSize (swarmViewport.getWidth() - 10, st.totalHeight());
+    st.resized();
+    st.repaint();
+}
+
 void Content::hint (const String& h)
 {
     if (! settings.hints) return;
@@ -1787,6 +1922,7 @@ void Content::timerCallback()
     abB.setToggleState (proc.abSlot() == 1, dontSendNotification);
 
     if (tab == 0) clearPath.setVisible (drawnPathInUse());
+    if (computeSwarmPanelKey() != swarmPanelKey) rebuildSwarmRight();
 
     if (tab == 2 && L != nullptr)
     {

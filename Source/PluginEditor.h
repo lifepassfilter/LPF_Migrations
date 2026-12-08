@@ -109,6 +109,23 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> att;
 };
 
+// One source in the swarm: its colour, its share of the agents and its swarm level.
+class PerSourceRow : public juce::Component
+{
+public:
+    PerSourceRow (Ctx&, int source);
+    void resized() override;
+    void paint (juce::Graphics&) override;
+private:
+    Ctx& ctx;
+    int src;
+    juce::Label name, shareV, levelV;
+    ParamSlider share, level;
+    juce::RangedAudioParameter* shareP = nullptr, * levelP = nullptr;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> shareA, levelA;
+    void refresh();
+};
+
 // A row of buttons for a choice parameter (path modes).
 class Segmented : public juce::Component
 {
@@ -345,7 +362,12 @@ private:
     std::unique_ptr<Stack> swarmRight;
     juce::OwnedArray<Hinted<juce::TextButton>> behaviours;
     std::unique_ptr<ToggleRow> swarmOnT, agentDopT, leadOnT;
-    std::unique_ptr<ChoiceRow> sourceC, layoutC, listenerC;
+    std::unique_ptr<ChoiceRow> sourceC, layoutC, listenerC, modeC;
+    juce::OwnedArray<juce::Component> swarmOwned;
+    juce::Label perSourceCaption, noSourceNote;
+    int64_t swarmPanelKey = -1;
+    int64_t computeSwarmPanelKey() const;
+    void rebuildSwarmRight();
 
     // output tab
     std::unique_ptr<Stack> outLeft, outRight;

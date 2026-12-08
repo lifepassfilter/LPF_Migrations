@@ -3,6 +3,7 @@
 // Writes a few WAVs to listen to.
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "Engine.h"
+#include <functional>
 
 static int failures = 0;
 static void check (bool ok, const juce::String& what)
@@ -49,7 +50,8 @@ struct Run { juce::AudioBuffer<float> out; double seconds = 0.0; };
 
 static Run render (const migr::Params& p, const Spatial::Layout* layout, const juce::AudioBuffer<float>& src,
                    double sr, int channels, int block = 256, bool playing = true,
-                   const std::vector<migr::PathPoint>* path = nullptr)
+                   const std::vector<migr::PathPoint>* path = nullptr,
+                   std::function<void (const migr::Engine&, double)> probe = {})
 {
     juce::ScopedNoDenormals noDenormals;   // as in the plugin
     migr::Engine e;
@@ -74,6 +76,7 @@ static Run render (const migr::Params& p, const Spatial::Layout* layout, const j
         tr.ppq = tr.timeSec * 2.0;
         e.process (io, ins, tr, p);
         for (int c = 0; c < channels; ++c) r.out.copyFrom (c, pos, io, c, 0, n);
+        if (probe) probe (e, (pos + n) / sr);
     }
     r.seconds = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
     return r;
@@ -144,6 +147,33 @@ int main (int argc, char** argv)
         bench ("no pitch jitter", [] (migr::Params& p) { p.pitchJitter = 0; });
         bench ("no swarm", [] (migr::Params& p) { p.swarmOn = false; });
         bench ("no swarm, no room", [] (migr::Params& p) { p.swarmOn = false; p.reflDb = -60; p.revDb = -60; });
+        return 0;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "--stands")
+    {
+        auto src = chirps (sr, 5.0);
+        for (int fmt : { 1, 15, 20 })
+        {
+            auto L = Spatial::build (fmt, false);
+            for (int ag : { 48, 256 })
+                for (float mass : { 0.0f, 0.7f })
+                {
+                    float lv[2];
+                    for (int lp = 0; lp < 2; ++lp)
+                    {
+                        migr::Params p;
+                        p.src[0].input = migr::kMaxInputs + 1;
+                        p.swarmOn = true; p.swarmLayout = migr::LayoutStadium; p.agents = ag; p.mass = mass;
+                        p.swarmSource = migr::SrcGrains; p.pitchJitter = 300.0f; p.timeSpreadMs = 2000.0f; p.density = 0.7f; p.grainMs = 600.0f;
+                        p.levelSpreadDb = 9.0f; p.swarmDb = 6.0f; p.roomSize = 60.0f; p.roomDecay = 2.4f; p.roomDamp = 0.65f; p.reflDb = -14.0f; p.revDb = -14.0f;
+                        p.listenerPos = lp;
+                        auto r = render (p, L.get(), src, sr, L->outChannels);
+                        double e = 0; for (int c = 0; c < r.out.getNumChannels(); ++c) { auto v = rms (r.out, c, (int) (2 * sr), (int) (3 * sr)); e += v * v; }
+                        lv[lp] = juce::Decibels::gainToDecibels ((float) std::sqrt (e));
+                    }
+                    std::printf ("fmt %2d (%2d ch) agents %3d mass %.1f: pitch %6.1f  stands %6.1f\n", fmt, L->outChannels, ag, mass, lv[0], lv[1]);
+                }
+        }
         return 0;
     }
 
@@ -444,6 +474,101 @@ int main (int argc, char** argv)
                "Mass from a mostly silent source: " + juce::String (holePct, 1) + " % of 10 ms windows in a hole, envelope roughness "
                + juce::String (rough, 2) + " dB per 10 ms");
         write (rm.out, sr, "migrations_mass_sparse_binaural.wav");
+    }
+
+    // 10. The swarm follows its sources: mixed (one flock) and per source (one flock each)
+    {
+        auto L = Spatial::build (1, false);
+        auto two = chirps (sr, 10.0);          // inputs 1 and 2 both play
+        auto setup = [] (migr::Params& p, int mode)
+        {
+            p.swarmOn = true; p.swarmMode = mode; p.agents = 64; p.spread = 4.0f;
+            p.src[0].input = 1; p.src[1].input = 2;
+            for (int i = 2; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+            p.formation = migr::FormCircle; p.formAroundYou = true; p.formRadius = 12.0f; p.formRotate = 0.1f;   // 1 turn in 10 s
+        };
+        struct Acc { double d[2] {}, other[2] {}; int n = 0, cnt[2] {}, wrong = 0; };
+        auto measure = [] (Acc& acc)
+        {
+            return [&acc] (const migr::Engine& e, double t)
+            {
+                if (t < 3.0 || std::fmod (t, 0.1) > 0.006) return;
+                float c[2][3] {}; int n[2] {};
+                for (int k = 0; k < migr::kMaxAgents; ++k)
+                {
+                    if (! e.viewAgentOn[(size_t) k].load()) continue;
+                    const int s = e.viewAgentSrc[(size_t) k].load();
+                    if (s < 0 || s > 1) { ++acc.wrong; continue; }
+                    for (int q = 0; q < 3; ++q) c[s][q] += e.viewAgent[(size_t) k][q].load();
+                    ++n[s];
+                }
+                for (int s = 0; s < 2; ++s)
+                {
+                    if (n[s] == 0) continue;
+                    float dx = 0, dy = 0, ox = 0, oy = 0;
+                    dx = c[s][0] / n[s] - e.viewSrc[(size_t) s][0].load(); dy = c[s][1] / n[s] - e.viewSrc[(size_t) s][1].load();
+                    ox = c[s][0] / n[s] - e.viewSrc[(size_t) (1 - s)][0].load(); oy = c[s][1] / n[s] - e.viewSrc[(size_t) (1 - s)][1].load();
+                    acc.d[s] += std::sqrt (dx * dx + dy * dy); acc.other[s] += std::sqrt (ox * ox + oy * oy);
+                    acc.cnt[s] = n[s];
+                }
+                ++acc.n;
+            };
+        };
+
+        // one source turning round you: the whole (mixed) swarm stays with it
+        {
+            migr::Params p; setup (p, migr::SwarmMixed); p.src[1].input = 0;
+            Acc a; render (p, L.get(), two, sr, 2, 256, true, nullptr, measure (a));
+            const double d = a.d[0] / juce::jmax (1, a.n);
+            check (a.n > 10 && d < 4.0, "Mixed, one source turning round you at 12 m: the swarm stays with it (centre "
+                   + juce::String (d, 1) + " m from the source on average)");
+        }
+        // two sources: mixed = one flock between them, each voice leaning to the source it copies
+        {
+            migr::Params p; setup (p, migr::SwarmMixed);
+            Acc a; render (p, L.get(), two, sr, 2, 256, true, nullptr, measure (a));
+            const double d0 = a.d[0] / juce::jmax (1, a.n), o0 = a.other[0] / juce::jmax (1, a.n);
+            check (a.n > 10 && d0 < o0 && a.wrong == 0, "Mixed, two sources: voices copying source 1 sit closer to it ("
+                   + juce::String (d0, 1) + " m) than to source 2 (" + juce::String (o0, 1) + " m)");
+        }
+        // per source: two flocks, each round its own source, following it
+        {
+            migr::Params p; setup (p, migr::SwarmPerSource);
+            p.src[1].swarmShare = 0.333f;
+            Acc a; render (p, L.get(), two, sr, 2, 256, true, nullptr, measure (a));
+            const double d0 = a.d[0] / juce::jmax (1, a.n), d1 = a.d[1] / juce::jmax (1, a.n);
+            check (a.n > 10 && d0 < 3.0 && d1 < 3.0 && a.wrong == 0,
+                   "Per source: each swarm stays round its own moving source (" + juce::String (d0, 1) + " m and " + juce::String (d1, 1) + " m)");
+            check (a.cnt[0] == 48 && a.cnt[1] == 16, "Per source: shares 100 % / 33 % give " + juce::String (a.cnt[0]) + " and "
+                   + juce::String (a.cnt[1]) + " voices (expected 48 and 16)");
+        }
+        // stadium per source: source 1 fills the left stands, source 2 the right
+        {
+            migr::Params p; setup (p, migr::SwarmPerSource);
+            p.swarmLayout = migr::LayoutStadium; p.agents = 200;
+            int ok = 0, all = 0;
+            render (p, L.get(), two, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (t < 2.0 || std::fmod (t, 0.5) > 0.006) return;
+                for (int k = 0; k < migr::kMaxAgents; ++k)
+                {
+                    if (! e.viewAgentOn[(size_t) k].load()) continue;
+                    const int s = e.viewAgentSrc[(size_t) k].load();
+                    const float x = e.viewAgent[(size_t) k][0].load();
+                    ++all; if ((s == 0 && x < 0.0f) || (s == 1 && x > 0.0f)) ++ok;
+                }
+            });
+            check (all > 0 && ok == all, "Stadium per source: source 1 in the left stands, source 2 in the right (" + juce::String (ok) + "/" + juce::String (all) + ")");
+        }
+        // a source's swarm level
+        {
+            migr::Params p; setup (p, migr::SwarmPerSource); p.src[1].input = 0;
+            auto r1 = render (p, L.get(), two, sr, 2);
+            p.src[0].swarmDb = -12.0f;
+            auto r2 = render (p, L.get(), two, sr, 2);
+            const float diff = juce::Decibels::gainToDecibels (rms (r2.out, 0, (int) (3 * sr), (int) (5 * sr)) / rms (r1.out, 0, (int) (3 * sr), (int) (5 * sr)));
+            check (std::abs (diff + 12.0f) < 1.5f, "Source swarm level -12 dB: swarm " + juce::String (diff, 1) + " dB");
+        }
     }
 
     std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures, failures == 1 ? "" : "s");

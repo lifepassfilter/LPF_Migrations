@@ -70,6 +70,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
         add (new APF (pid (id + "dist"), nm + "Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 4.0f, unit ("m", 1)));
         add (new APC (pid (id + "path"), nm + "Path", pathModeNames(), PathFree));
         add (new APF (pid (id + "speed"), nm + "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
+        add (new APF (pid (id + "swDb"), nm + "Swarm Level", NR (-60.0f, 12.0f, 0.1f), 0.0f, decibels (true)));
+        add (new APF (pid (id + "swShare"), nm + "Swarm Share", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     }
     add (new APF (pid ("focus"), "Focus", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     add (new APF (pid ("nearField"), "Near-field Boost", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
@@ -133,6 +135,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new API (pid ("seed"), "Seed", 1, 999, 1));
     add (new APF (pid ("swarmDb"), "Swarm Level", NR (-24.0f, 24.0f, 0.1f), 0.0f, decibels()));
     add (new APC (pid ("swarmLayout"), "Swarm Layout", layoutNames(), LayoutFlock));
+    add (new APC (pid ("swarmMode"), "Swarm Mode", swarmModeNames(), SwarmMixed));
     add (new APF (pid ("stadiumSize"), "Stadium Size", skewed (40.0f, 400.0f, 180.0f, 1.0f), 200.0f, unit ("m", 0)));
     add (new API (pid ("tiers"), "Tiers", 1, 4, 3));
     add (new APC (pid ("listenerPos"), "Listener", listenerNames(), 0));
@@ -190,9 +193,9 @@ MigrationsProcessor::MigrationsProcessor()
                           .withOutput ("Output", defaultOutputBus (Spatial::maxChannels), true)),
       apvts (*this, nullptr, "MIGRATIONS", createLayout())
 {
-    static const char* const fields[12] = { "in", "lvl", "mute", "solo", "follow", "off", "width", "az", "el", "dist", "path", "speed" };
+    static const char* const fields[14] = { "in", "lvl", "mute", "solo", "follow", "off", "width", "az", "el", "dist", "path", "speed", "swDb", "swShare" };
     for (int n = 0; n < kMaxSources; ++n)
-        for (int k = 0; k < 12; ++k)
+        for (int k = 0; k < 14; ++k)
             srcParam[(size_t) n][(size_t) k] = apvts.getRawParameterValue ("s" + juce::String (n + 1) + fields[k]);
     refreshLayout (true);
     startTimerHz (20);
@@ -241,10 +244,11 @@ void MigrationsProcessor::readParams (Params& p) const
         sp.mute = q[2]->load() > 0.5f; sp.solo = q[3]->load() > 0.5f; sp.follow = q[4]->load() > 0.5f;
         sp.offset = q[5]->load(); sp.width = q[6]->load(); sp.az = q[7]->load(); sp.el = q[8]->load();
         sp.dist = q[9]->load(); sp.pathMode = (int) std::lround (q[10]->load()); sp.speed = q[11]->load();
+        sp.swarmDb = q[12]->load() <= -59.5f ? -200.0f : q[12]->load(); sp.swarmShare = q[13]->load();
     }
     p.formation = i ("formation"); p.formAroundYou = i ("formCentre") == 0; p.formRadius = f ("formRadius");
     p.formRotate = f ("formRotate"); p.formSpread = f ("formSpread"); p.formHeight = f ("formHeight"); p.formWobble = f ("formWobble");
-    p.swarmLayout = i ("swarmLayout"); p.stadiumSize = f ("stadiumSize"); p.tiers = i ("tiers"); p.listenerPos = i ("listenerPos");
+    p.swarmLayout = i ("swarmLayout"); p.swarmMode = i ("swarmMode"); p.stadiumSize = f ("stadiumSize"); p.tiers = i ("tiers"); p.listenerPos = i ("listenerPos");
     p.mass = f ("mass"); p.swell = f ("swell"); p.swellSec = f ("swellSec"); p.wave = f ("wave"); p.chant = f ("chant");
     p.az = f ("az"); p.el = f ("el"); p.dist = f ("dist"); p.focus = f ("focus");
     p.nearField = f ("nearField"); p.leadOn = b ("leadOn"); p.leadDb = f ("leadDb");

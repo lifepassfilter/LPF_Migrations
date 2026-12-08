@@ -50,6 +50,8 @@ inline juce::StringArray centreNames()      { return { "Around you", "On the pat
 enum SwarmLayout { LayoutFlock, LayoutStadium };
 inline juce::StringArray layoutNames()      { return { "Flock", "Stadium" }; }
 inline juce::StringArray listenerNames()    { return { "On the pitch", "In the stands" }; }
+enum SwarmMode { SwarmMixed, SwarmPerSource };
+inline juce::StringArray swarmModeNames()   { return { "Mixed", "Per source" }; }
 
 // Source input choice: 0 = off, 1..16 = one input, 17..24 = a stereo pair, 25 = the mix of all inputs.
 inline juce::StringArray sourceInputNames()
@@ -87,6 +89,7 @@ struct SourceParams
     float levelDb = 0, offset = 0, width = 0, az = 0, el = 0, dist = 4, speed = 5;
     bool  mute = false, solo = false, follow = true;
     int   pathMode = PathFree;
+    float swarmDb = 0, swarmShare = 1;     // this source's swarm: level, and share of the agents
 };
 
 struct Params
@@ -114,6 +117,7 @@ struct Params
     // swarm
     bool  swarmOn = false;
     int   swarmLayout = LayoutFlock;
+    int   swarmMode = SwarmMixed;          // one swarm mixing the sources, or one swarm per source
     int   agents = 48;
     float spread = 8, swarmSpeed = 4, cohesion = 0.5f, separation = 0.4f, alignment = 0.6f, wander = 0.3f,
           attract = 0.5f, height = 0.3f;
@@ -144,6 +148,7 @@ public:
         std::string err;
         bed = Spatial::buildCustom (bedLayout, "bed", err);
         for (auto& a : viewAgent) { a[0].store (0); a[1].store (0); a[2].store (0); }
+        for (auto& a : viewAgentSrc) a.store (-1);
         for (auto& v : viewAgentOn) v.store (false);
         for (auto& s : viewSrc) { s[0].store (0); s[1].store (3); s[2].store (0); }
         for (auto& v : viewSrcOn) v.store (false);
@@ -378,6 +383,7 @@ public:
     std::array<std::atomic<float>, kMaxSources> viewSrcPitch, viewSrcSpeed;
     std::array<std::atomic<bool>, kMaxInputs> viewInputSeen;
     std::array<std::array<std::atomic<float>, 3>, kMaxAgents> viewAgent;
+    std::array<std::atomic<int>, kMaxAgents> viewAgentSrc;     // the source an agent reads (-1: the mix)
     std::array<std::atomic<bool>, kMaxAgents> viewAgentOn;
     std::array<std::atomic<float>, Spatial::maxChannels> meters;
     std::atomic<int>   viewOutChannels { 2 }, viewHostChannels { 2 }, viewHostInputs { 2 }, viewActiveAgents { 0 }, viewActiveSources { 0 };
@@ -441,6 +447,7 @@ private:
         float g0 = 0, g1 = 0, lpA = 0.5f, lp = 0, angle = 0;
         float rate = 1.0f;          // fixed detune of this stream: one more person, not a warble
         float hpA = 0.0f, hp = 0.0f;
+        int grp = 0;                // per source: the source group this stream reads
     };
 
     //==========================================================================
@@ -680,14 +687,20 @@ private:
         if (refN > 0) for (int k = 0; k < 3; ++k) roomRef[k] = refSum[k] / (float) refN;
         else for (int k = 0; k < 3; ++k) roomRef[k] = centre[k];
 
-        // ---- swarm centre: the formation centre ----------------------------
-        if (! swarmInit) { for (int k = 0; k < 3; ++k) attr[k] = prevAttr[k] = centre[k]; swarmInit = true; }
-        for (int k = 0; k < 3; ++k) attr[k] = centre[k];
-        if (P.swarmOn && P.swarmLayout == LayoutFlock && P.formAroundYou)
+        // ---- swarm centre: the middle of the playing sources, so the swarm goes where they go
+        // (with no source playing: the formation centre, a little in front when it is around you)
         {
-            // around you: the flock circles a point in front, at its own spread
-            attr[1] += P.spread * 0.8f;
+            float c[3] {}; int n = 0;
+            for (const auto& s : source) if (s.enabled) { for (int k = 0; k < 3; ++k) c[k] += s.pos[k]; ++n; }
+            if (n > 0) for (int k = 0; k < 3; ++k) centroid[k] = c[k] / (float) n;
+            else
+            {
+                for (int k = 0; k < 3; ++k) centroid[k] = centre[k];
+                if (P.swarmLayout == LayoutFlock && P.formAroundYou) centroid[1] += P.spread * 0.8f;
+            }
         }
+        if (! swarmInit) { for (int k = 0; k < 3; ++k) attr[k] = prevAttr[k] = centroid[k]; swarmInit = true; }
+        for (int k = 0; k < 3; ++k) attr[k] = centroid[k];
         viewAX.store (attr[0]); viewAY.store (attr[1]); viewAZ.store (attr[2]);
         if (P.swarmOn && P.swarmLayout == LayoutStadium) { roomRef[0] = 0; roomRef[1] = stadiumRy * 0.7f; roomRef[2] = 3; }
 
@@ -849,8 +862,130 @@ private:
         if (feedCount == 0) { feed[0] = kMixChannel; feedCount = 1; }
     }
 
+    // The agents are shared between the playing sources (each source's share): one group per
+    // source. Mixed: the groups are interleaved and form one flock; per source: each group is its
+    // own flock round its source, or its own sector of the stands.
+    struct Group
+    {
+        int src = -1, ch0 = kMixChannel, ch1 = kMixChannel, start = 0, count = 0, cum = 0;
+        bool stereo = false;
+        float gain = 1.0f, pos[3] {}, prev[3] {};
+    };
+
+    void updateGroups (int N)
+    {
+        int n = 0;
+        float wsum = 0.0f;
+        for (int i = 0; i < kMaxSources; ++i)
+        {
+            const auto& s = source[(size_t) i];
+            if (! s.enabled) continue;
+            auto& g = grp[(size_t) n++];
+            const bool same = g.src == i;
+            g.src = i; g.ch0 = s.ch0; g.ch1 = s.stereo ? s.ch1 : s.ch0; g.stereo = s.stereo;
+            g.gain = juce::Decibels::decibelsToGain (P.src[(size_t) i].swarmDb, -60.0f);
+            for (int k = 0; k < 3; ++k) { g.prev[k] = same ? g.pos[k] : s.pos[k]; g.pos[k] = s.pos[k]; }
+            wsum += juce::jmax (0.0f, P.src[(size_t) i].swarmShare);
+        }
+        if (n == 0)
+        {
+            auto& g = grp[0];
+            const bool same = g.src == -1 && grpCount == 1;
+            g.src = -1; g.ch0 = g.ch1 = kMixChannel; g.stereo = false; g.gain = 1.0f;
+            for (int k = 0; k < 3; ++k) { g.prev[k] = same ? g.pos[k] : centroid[k]; g.pos[k] = centroid[k]; }
+            n = 1; wsum = 0.0f;
+        }
+        grpCount = n;
+
+        // agents per group (largest remainder), a share of 0 gets none
+        std::array<float, kMaxSources> want {};
+        int given = 0;
+        for (int g = 0; g < n; ++g)
+        {
+            const float w = wsum > 1e-6f ? juce::jmax (0.0f, grp[(size_t) g].src >= 0 ? P.src[(size_t) grp[(size_t) g].src].swarmShare : 1.0f) / wsum
+                                         : 1.0f / (float) n;
+            want[(size_t) g] = w * (float) N;
+            grp[(size_t) g].count = (int) want[(size_t) g];
+            given += grp[(size_t) g].count;
+        }
+        while (given < N)
+        {
+            int best = 0; float br = -1.0f;
+            for (int g = 0; g < n; ++g)
+            {
+                const float r = want[(size_t) g] - (float) grp[(size_t) g].count;
+                if (r > br) { br = r; best = g; }
+            }
+            ++grp[(size_t) best].count; ++given;
+        }
+        int cum = 0;
+        for (int g = 0; g < n; ++g) { grp[(size_t) g].cum = cum; cum += grp[(size_t) g].count; }
+
+        // reassign only when something changed
+        uint64_t key = 1469598103934665603ull;
+        auto mix = [&key] (uint64_t v) { key ^= v; key *= 1099511628211ull; };
+        mix ((uint64_t) P.swarmMode); mix ((uint64_t) N); mix ((uint64_t) P.swarmLayout);
+        for (int g = 0; g < n; ++g) { mix ((uint64_t) (grp[(size_t) g].src + 2)); mix ((uint64_t) grp[(size_t) g].count); mix ((uint64_t) (grp[(size_t) g].ch0 * 64 + grp[(size_t) g].ch1)); }
+        if (key == assignKey) return;
+        assignKey = key;
+        assignChanged = true;
+
+        std::array<int, kMaxSources> taken {};
+        for (int k = 0; k < N; ++k)
+        {
+            int g = 0;
+            if (P.swarmMode == SwarmPerSource)
+            {
+                while (g < n - 1 && k >= grp[(size_t) g].cum + grp[(size_t) g].count) ++g;
+            }
+            else
+            {
+                // interleaved: the group furthest behind its share takes the next agent
+                float best = -1e9f;
+                for (int h = 0; h < n; ++h)
+                {
+                    if (taken[(size_t) h] >= grp[(size_t) h].count) continue;
+                    const float lag = (float) grp[(size_t) h].count * (float) (k + 1) / (float) N - (float) taken[(size_t) h];
+                    if (lag > best) { best = lag; g = h; }
+                }
+            }
+            agentGrp[(size_t) k] = (uint8_t) g;
+            agentIdx[(size_t) k] = (int16_t) taken[(size_t) g]++;
+        }
+    }
+
+    const Group& groupOf (int k) const { return grp[(size_t) juce::jmin ((int) agentGrp[(size_t) k], grpCount - 1)]; }
+
+    // where an agent is drawn to: its own source (per source), or halfway between its source and
+    // the middle of all of them (mixed: one flock that leans towards what each member copies)
+    void agentTarget (int k, float out[3], float drag[3]) const
+    {
+        const auto& g = groupOf (k);
+        if (P.swarmMode == SwarmPerSource || grpCount <= 1 || g.src < 0)
+        {
+            for (int c = 0; c < 3; ++c) { out[c] = g.pos[c]; drag[c] = g.pos[c] - g.prev[c]; }
+            if (g.src < 0) for (int c = 0; c < 3; ++c) { out[c] = attr[c]; drag[c] = attr[c] - prevAttr[c]; }
+            return;
+        }
+        for (int c = 0; c < 3; ++c)
+        {
+            out[c] = 0.5f * (g.pos[c] + attr[c]);
+            drag[c] = 0.5f * ((g.pos[c] - g.prev[c]) + (attr[c] - prevAttr[c]));
+        }
+    }
+
+    // per source, in a stadium: each group gets its own sector of the bowl, the first one on the left
+    float sectorAngle (int k) const
+    {
+        const auto& g = groupOf (k);
+        const int N = juce::jmax (1, assignN);
+        const float frac = (agentIdx[(size_t) k] + 0.15f + 0.7f * hash01 (P.seed, k, 52)) / (float) juce::jmax (1, g.count);
+        const float first = (float) grp[0].count / (float) N;
+        return juce::MathConstants<float>::pi + juce::MathConstants<float>::twoPi * (((float) g.cum + frac * (float) g.count) / (float) N - 0.5f * first);
+    }
+
     // Stadium geometry: tiers of an oval bowl, the listener on the pitch or in the first tier.
-    void stadiumPoint (int k, int salt, float out[3], float& angle) const
+    void stadiumPoint (int k, int salt, float out[3], float& angle, float angleOverride = -100.0f) const
     {
         const float S = juce::jlimit (40.0f, 400.0f, P.stadiumSize);
         const int tiers = juce::jlimit (1, 4, P.tiers);
@@ -867,7 +1002,7 @@ private:
             pick -= w;
             tier = t;
         }
-        angle = juce::MathConstants<float>::twoPi * hash01 (P.seed + salt, k, 52);
+        angle = angleOverride > -99.0f ? angleOverride : juce::MathConstants<float>::twoPi * hash01 (P.seed + salt, k, 52);
         const float jit = (hash01 (P.seed + salt, k, 53) - 0.5f) * step * 0.8f;
         const float rx = fx + 6.0f + step * (float) tier + jit, ry = fy + 6.0f + step * (float) tier + jit;
         out[0] = rx * std::cos (angle);
@@ -918,7 +1053,8 @@ private:
         const int sd = P.seed;
         if (P.swarmLayout == LayoutStadium)
         {
-            stadiumPoint (k, 0, a.pos, a.angle);
+            if (P.swarmMode == SwarmPerSource) stadiumPoint (k, 0, a.pos, a.angle, sectorAngle (k));
+            else stadiumPoint (k, 0, a.pos, a.angle);
             a.vel[0] = a.vel[1] = a.vel[2] = 0.0f;
         }
         else
@@ -926,9 +1062,11 @@ private:
             // a point in a ball around the swarm centre, flattened by Height
             float r = P.spread * std::cbrt (hash01 (sd, k, 1));
             float th = juce::MathConstants<float>::twoPi * hash01 (sd, k, 2), ph = std::acos (2.0f * hash01 (sd, k, 3) - 1.0f);
-            a.pos[0] = attr[0] + r * std::sin (ph) * std::cos (th);
-            a.pos[1] = attr[1] + r * std::sin (ph) * std::sin (th);
-            a.pos[2] = attr[2] + r * std::cos (ph) * juce::jmax (0.05f, P.height);
+            float tg[3], dr[3];
+            agentTarget (k, tg, dr);
+            a.pos[0] = tg[0] + r * std::sin (ph) * std::cos (th);
+            a.pos[1] = tg[1] + r * std::sin (ph) * std::sin (th);
+            a.pos[2] = tg[2] + r * std::cos (ph) * juce::jmax (0.05f, P.height);
             const float vth = juce::MathConstants<float>::twoPi * hash01 (sd, k, 4);
             a.vel[0] = std::cos (vth) * P.swarmSpeed; a.vel[1] = std::sin (vth) * P.swarmSpeed; a.vel[2] = 0.0f;
         }
@@ -948,7 +1086,8 @@ private:
         a.pitch = std::pow (2.0f, (hash01 (sd, k, 6) * 2.0f - 1.0f) * P.pitchJitter * (together ? 0.15f : 1.0f) / 1200.0f);
         a.timeOffset = hash01 (sd, k, 7) * P.timeSpreadMs * (together ? 0.03f : 1.0f) * 0.001f * (float) sr;
         a.level = juce::Decibels::decibelsToGain (-P.levelSpreadDb * hash01 (sd, k, 8));
-        a.channel = feed[(size_t) (k % feedCount)];
+        const auto& g = groupOf (k);
+        a.channel = (g.stereo && (agentIdx[(size_t) k] & 1)) ? g.ch1 : g.ch0;
     }
 
     // crowd excitement: slow swells, and a wave running round the stadium
@@ -976,6 +1115,8 @@ private:
         updateFeeds();
         const bool stadium = P.swarmLayout == LayoutStadium;
         const int want = P.swarmOn ? juce::jlimit (0, kMaxAgents, juce::jmin (P.agents, P.agentLimit)) : 0;
+        assignN = juce::jmax (1, want);
+        updateGroups (assignN);
         const float skey[] = { (float) P.seed, stadium ? 1.0f : 0.0f, P.stadiumSize, (float) P.tiers, (float) P.listenerPos, P.distLaw };
         bool reseed = agentsSeeded != P.seed;
         for (int i = 0; i < 6; ++i) if (skey[i] != stadiumKey[(size_t) i]) reseed = true;
@@ -988,6 +1129,19 @@ private:
             stadiumRy = S * 0.21f + 6.0f;
             stadiumNear = S * 0.21f + 6.0f;
             if (P.listenerPos == 1) stadiumNear = standsReference();
+            assignChanged = false;
+        }
+        if (assignChanged)
+        {
+            // a source came or went, or its share changed: per source in a stadium the sectors move
+            assignChanged = false;
+            if (stadium)
+                for (int k = 0; k < assignN; ++k)
+                {
+                    auto& a = agent[(size_t) k];
+                    if (P.swarmMode == SwarmPerSource) stadiumPoint (k, 0, a.pos, a.angle, sectorAngle (k));
+                    else stadiumPoint (k, 0, a.pos, a.angle);
+                }
         }
 
         int active = 0;
@@ -995,7 +1149,6 @@ private:
         const int N = juce::jmax (1, want);
         const float sepR = juce::jmax (0.3f, P.spread * 1.2f / std::cbrt ((float) N));
         const float t = (float) tick * dt;
-        const float drag[3] = { attr[0] - prevAttr[0], attr[1] - prevAttr[1], attr[2] - prevAttr[2] };
         const float normGain = juce::Decibels::decibelsToGain (P.swarmDb) * swellGain()
                              / std::sqrt ((float) N * juce::jlimit (0.05f, 1.0f, P.density) * 0.5f + 0.5f);
         // in a stadium the level is relative to the nearest seats, so the bowl is not lost in distance
@@ -1016,11 +1169,20 @@ private:
                 // ---- flocking (a few neighbours per step, rotating: cheap and deterministic)
                 float coh[3] {}, sep[3] {}, ali[3] {};
                 int nn = 0;
-                if (N > 1)
+                float tg[3], drag[3];
+                agentTarget (k, tg, drag);
+                // neighbours: the whole flock (mixed), or only the agents of the same source
+                int gs = 0, gn = N, kk = k;
+                if (P.swarmMode == SwarmPerSource && k < N)
+                {
+                    const auto& g = groupOf (k);
+                    gs = g.cum; gn = juce::jmax (1, g.count); kk = k - gs;
+                }
+                if (gn > 1)
                 {
                     for (int m = 0; m < 10; ++m)
                     {
-                        const int j = (k + 1 + ((m * 37 + (int) tick * 7) % (N - 1))) % N;
+                        const int j = gs + (kk + 1 + ((m * 37 + (int) tick * 7) % (gn - 1))) % gn;
                         if (j == k) continue;
                         const auto& b = agent[(size_t) j];
                         float d[3] = { a.pos[0] - b.pos[0], a.pos[1] - b.pos[1], a.pos[2] - b.pos[2] };
@@ -1041,13 +1203,13 @@ private:
                         des[c] += P.alignment * (ali[c] / (float) nn);
                     }
                     des[c] += P.separation * sep[c] * speed;
-                    des[c] += P.attract * (attr[c] - a.pos[c]) * inv * speed;
+                    des[c] += P.attract * (tg[c] - a.pos[c]) * inv * speed;
                 }
                 const float w1 = 0.13f + 0.21f * hash01 (P.seed, k, 9), w2 = 0.11f + 0.19f * hash01 (P.seed, k, 10);
                 des[0] += P.wander * speed * std::sin (t * w1 * 6.28f + 7.0f * hash01 (P.seed, k, 11)) * 1.5f;
                 des[1] += P.wander * speed * std::cos (t * w2 * 6.28f + 7.0f * hash01 (P.seed, k, 12)) * 1.5f;
                 des[2] += P.wander * speed * P.height * std::sin (t * (w1 + w2) * 3.14f + 7.0f * hash01 (P.seed, k, 13));
-                float off[3] = { a.pos[0] - attr[0], a.pos[1] - attr[1], a.pos[2] - attr[2] };
+                float off[3] = { a.pos[0] - tg[0], a.pos[1] - tg[1], a.pos[2] - tg[2] };
                 const float od = std::sqrt (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
                 if (od > P.spread)
                     for (int c = 0; c < 3; ++c) des[c] -= off[c] / od * (od - P.spread) * inv * (speed + 1.0f) * 3.0f;
@@ -1072,7 +1234,7 @@ private:
             a.d1 = first ? dop : slewDelay (a.d0, dop);
             a.g0 = first ? 0.0f : a.g1;
             a.g1 = std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw) * a.level * normGain
-                 * (stadium ? waveGain (a.angle) : 1.0f);
+                 * (stadium ? waveGain (a.angle) : 1.0f) * groupOf (k).gain;
             a.a0 = first ? onePole (20000.0f) : a.a1;
             a.a1 = onePole (P.airAbs ? 20000.0f / (1.0f + d / 25.0f) : 20000.0f);
             a.s0 = a.s1;
@@ -1087,6 +1249,7 @@ private:
             {
                 viewAgent[(size_t) k][0].store (a.pos[0]); viewAgent[(size_t) k][1].store (a.pos[1]); viewAgent[(size_t) k][2].store (a.pos[2]);
                 viewAgentOn[(size_t) k].store (true);
+                viewAgentSrc[(size_t) k].store (groupOf (k).src);
             }
         }
         viewActiveAgents.store (active);
@@ -1113,24 +1276,47 @@ private:
         for (int m = 0; m < kMassStreams; ++m)
         {
             auto& ms = mass[(size_t) m];
+            // per source, each stream belongs to one source (in proportion to its share of agents)
+            const bool per = P.swarmMode == SwarmPerSource && grpCount > 1;
+            ms.grp = 0;
+            if (per)
+            {
+                const float at = ((float) m + 0.5f) / (float) kMassStreams * (float) assignN;
+                while (ms.grp < grpCount - 1 && at >= (float) (grp[(size_t) ms.grp].cum + grp[(size_t) ms.grp].count)) ++ms.grp;
+            }
+            const auto& g = grp[(size_t) ms.grp];
             float p[3];
-            if (stadium) stadiumPoint (m, 977, p, ms.angle);
+            if (stadium)
+            {
+                if (per)
+                {
+                    const int N = juce::jmax (1, assignN);
+                    const float first = (float) grp[0].count / (float) N;
+                    const float frac = hash01 (P.seed, m, 76);
+                    const float ang = juce::MathConstants<float>::pi
+                                    + juce::MathConstants<float>::twoPi * (((float) g.cum + frac * (float) g.count) / (float) N - 0.5f * first);
+                    stadiumPoint (m, 977, p, ms.angle, ang);
+                }
+                else stadiumPoint (m, 977, p, ms.angle);
+            }
             else
             {
-                // a shell around the swarm centre, a little bigger than the swarm
+                // a shell around the swarm (or around its source), a little bigger than the swarm
                 const float th = juce::MathConstants<float>::twoPi * hash01 (P.seed, m, 71);
                 const float ph = std::acos (2.0f * hash01 (P.seed, m, 72) - 1.0f);
                 const float r = P.spread * 1.3f;
-                p[0] = attr[0] + r * std::sin (ph) * std::cos (th);
-                p[1] = attr[1] + r * std::sin (ph) * std::sin (th);
-                p[2] = attr[2] + r * std::cos (ph) * juce::jmax (0.1f, P.height);
+                const float* o = per ? g.pos : attr;
+                p[0] = o[0] + r * std::sin (ph) * std::cos (th);
+                p[1] = o[1] + r * std::sin (ph) * std::sin (th);
+                p[2] = o[2] + r * std::cos (ph) * juce::jmax (0.1f, P.height);
                 ms.angle = th;
             }
             float az, el, d;
             Spatial::toDirection (p[0], p[1], p[2], az, el, d);
             d = juce::jmax (1.0f, d);
             ms.g0 = ms.g1;
-            ms.g1 = massActive ? base * std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw * 0.7f) * (stadium ? waveGain (ms.angle) : 1.0f) : 0.0f;
+            const float srcGain = per ? g.gain : 1.0f;
+            ms.g1 = massActive ? base * srcGain * std::pow (1.0f / juce::jmax (1.0f, d / distRef), P.distLaw * 0.7f) * (stadium ? waveGain (ms.angle) : 1.0f) : 0.0f;
             // softer and a little different on every stream, so they melt together
             const float h = hash01 (P.seed, m, 73);
             ms.lpA = onePole (juce::jmin (7000.0f, 16000.0f / (1.0f + d / 25.0f)) * (0.75f + 0.5f * h));
@@ -1168,7 +1354,7 @@ private:
         return y * (0.775f + 0.225f * y);
     }
 
-    void restartGrain (MassGrain& g, float rate, float wantedLen)
+    void restartGrain (MassGrain& g, float rate, float wantedLen, int grpIndex)
     {
         g.len = juce::jlimit (0.5f, 2.0f, wantedLen > 0.0f ? wantedLen / (float) sr : 0.5f + 1.5f * rand01()) * (float) sr;
         g.pos = 0.0f;
@@ -1178,7 +1364,13 @@ private:
         float bestLev = -1.0f;
         for (int t = 0; t < 6; ++t)
         {
-            const int ch = feed[(size_t) (nextRandom() % (uint32_t) feedCount)];
+            int ch;
+            if (grpIndex >= 0)
+            {
+                const auto& gr = grp[(size_t) grpIndex];
+                ch = (gr.stereo && (nextRandom() & 1)) ? gr.ch1 : gr.ch0;
+            }
+            else ch = feed[(size_t) (nextRandom() % (uint32_t) feedCount)];
             const float st = margin + rand01() * juce::jmax (1.0f, window - margin);
             // what this read will play: from st behind the head, the following len samples
             const float lev = levelBetween (ch, st - g.len, st);
@@ -1381,7 +1573,7 @@ private:
                             // interleave and the stream never dips (a little drift keeps it alive)
                             const auto& o = ms.g[1 - k];
                             const float wanted = massPrimed[(size_t) m] ? 2.0f * (o.len - o.pos) * (0.85f + 0.3f * rand01()) : 0.0f;
-                            restartGrain (g, ms.rate, wanted);
+                            restartGrain (g, ms.rate, wanted, (P.swarmMode == SwarmPerSource && grpCount > 1) ? ms.grp : -1);
                             if (! massPrimed[(size_t) m] && k == 1) g.pos = 0.5f * g.len;
                         }
                         const float ph = g.pos / g.len;
@@ -1723,6 +1915,13 @@ private:
 
     // swarm
     std::array<Agent, kMaxAgents> agent;
+    std::array<Group, kMaxSources> grp {};
+    int grpCount = 1, assignN = 1;
+    std::array<uint8_t, kMaxAgents> agentGrp {};
+    std::array<int16_t, kMaxAgents> agentIdx {};
+    uint64_t assignKey = 0;
+    bool assignChanged = false;
+    float centroid[3] { 0, 3, 0 };
     int agentsSeeded = -1;
     std::array<float, 6> stadiumKey {};
     float stadiumRy = 50.0f, stadiumNear = 48.0f;
