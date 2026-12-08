@@ -881,6 +881,37 @@ private:
         }
     }
 
+    // In the stands most of the crowd is far away and a few neighbours are very close: find the
+    // reference distance that gives the whole crowd the same total level as from the pitch.
+    float crowdPower (bool inStands, float distRef)
+    {
+        const int saved = P.listenerPos;
+        P.listenerPos = inStands ? 1 : 0;
+        float sum = 0.0f, p[3], ang;
+        for (int k = 0; k < kMaxAgents; k += 2)
+        {
+            stadiumPoint (k, 0, p, ang);
+            const float d = std::sqrt (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+            sum += std::pow (1.0f / juce::jmax (1.0f, d / distRef), 2.0f * P.distLaw);
+        }
+        P.listenerPos = saved;
+        return sum;
+    }
+
+    float standsReference()
+    {
+        const float S = juce::jlimit (40.0f, 400.0f, P.stadiumSize);
+        if (P.distLaw < 0.01f) return 3.0f;
+        const float target = crowdPower (false, S * 0.21f + 6.0f);
+        float lo = 1.0f, hi = S * 2.0f;
+        for (int it = 0; it < 24; ++it)
+        {
+            const float mid = std::sqrt (lo * hi);
+            if (crowdPower (true, mid) < target) lo = mid; else hi = mid;
+        }
+        return std::sqrt (lo * hi);
+    }
+
     void seedAgent (int k)
     {
         auto& a = agent[(size_t) k];
@@ -945,17 +976,18 @@ private:
         updateFeeds();
         const bool stadium = P.swarmLayout == LayoutStadium;
         const int want = P.swarmOn ? juce::jlimit (0, kMaxAgents, juce::jmin (P.agents, P.agentLimit)) : 0;
-        const float skey[] = { (float) P.seed, stadium ? 1.0f : 0.0f, P.stadiumSize, (float) P.tiers, (float) P.listenerPos };
+        const float skey[] = { (float) P.seed, stadium ? 1.0f : 0.0f, P.stadiumSize, (float) P.tiers, (float) P.listenerPos, P.distLaw };
         bool reseed = agentsSeeded != P.seed;
-        for (int i = 0; i < 5; ++i) if (skey[i] != stadiumKey[(size_t) i]) reseed = true;
+        for (int i = 0; i < 6; ++i) if (skey[i] != stadiumKey[(size_t) i]) reseed = true;
         if (reseed)
         {
-            for (int i = 0; i < 5; ++i) stadiumKey[(size_t) i] = skey[i];
+            for (int i = 0; i < 6; ++i) stadiumKey[(size_t) i] = skey[i];
             for (int k = 0; k < kMaxAgents; ++k) seedAgent (k);
             agentsSeeded = P.seed;
             const float S = juce::jlimit (40.0f, 400.0f, P.stadiumSize);
             stadiumRy = S * 0.21f + 6.0f;
-            stadiumNear = P.listenerPos == 1 ? 3.0f : S * 0.21f + 6.0f;
+            stadiumNear = S * 0.21f + 6.0f;
+            if (P.listenerPos == 1) stadiumNear = standsReference();
         }
 
         int active = 0;
@@ -1692,7 +1724,7 @@ private:
     // swarm
     std::array<Agent, kMaxAgents> agent;
     int agentsSeeded = -1;
-    std::array<float, 5> stadiumKey {};
+    std::array<float, 6> stadiumKey {};
     float stadiumRy = 50.0f, stadiumNear = 48.0f;
     bool swarmInit = false, swarmActive = false;
     float attr[3] { 0, 3, 0 }, prevAttr[3] { 0, 3, 0 };

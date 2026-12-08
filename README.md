@@ -87,7 +87,7 @@ The *Output & Safety* view tells you how many channels the format needs and warn
   *Wander* (free movement), *Attraction* (follow the centre), *Height* (flat layer to full 3D), *Spread* (size in metres).
 - **Layout: Stadium** — the agents sit still on the *Tiers* (1 to 4) of an oval bowl of the chosen *Size* (40 to 400 m), all
   around you, *On the pitch* or *In the stands*. Each voice arrives with its own delay, level and loss of highs: that spread is what
-  makes a crowd sound huge. The level is set from the nearest seats, so the bowl is not lost in distance. The *Stadium* room preset adds
+  makes a crowd sound huge. The level is set from the nearest seats, so the bowl is not lost in distance; *In the stands*, it is matched so the whole crowd keeps the same level as from the pitch. The *Stadium* room preset adds
   the far stands' echo and a long, dark tail.
 - **Crowd**: the *Mass layer* adds thousands more people as a diffuse roar (32 streams placed round the bowl, each reading long,
   overlapping passages of 0.5 to 2 s from the last seconds of the input, only where it has sound, each with its own fixed detune); *Swell* makes the crowd rise and fall by itself (*Swell speed* in seconds); *Wave* runs a wave of

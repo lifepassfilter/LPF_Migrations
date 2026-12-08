@@ -408,6 +408,16 @@ int main (int argc, char** argv)
         const float noMass = juce::Decibels::gainToDecibels (rms (r3.out, 0, (int) (2 * sr), (int) (3 * sr)));
         check (level > noMass + 1.0f, "Mass layer adds " + juce::String (level - noMass, 1) + " dB of crowd");
 
+        // in the stands the whole crowd keeps about the same level as from the pitch
+        {
+            migr::Params q = p; q.mass = 0.7f;
+            q.listenerPos = 1;
+            auto rs = render (q, layouts[1].get(), src, sr, 2);
+            const float stands = juce::Decibels::gainToDecibels (rms (rs.out, 0, (int) (2 * sr), (int) (3 * sr)));
+            check (finite (rs.out) && std::abs (stands - level) < 3.0f && peak (rs.out) < 1.0f,
+                   "In the stands: " + juce::String (stands, 1) + " dB RMS (on the pitch " + juce::String (level, 1) + " dB)");
+        }
+
         // the mass alone, from a source that is mostly silence (0.3 s of sound every 1.5 s): the roar
         // must stay continuous (reads skip silences) and smooth (long crossfades, no grain flutter)
         migr::Params m = p;
