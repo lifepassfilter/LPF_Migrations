@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include <set>
 
 namespace migrui
 {
@@ -531,6 +532,220 @@ Point<float> SceneView::toWorld (Point<float> s) const
     return { (s.x - r.getCentreX()) / rad * effRange, (r.getCentreY() - s.y) / rad * effRange };
 }
 
+int SceneView::gestureSlot (const Ctx& c) { return c.selected < 0 ? 0 : c.selected + 1; }
+
+void SceneView::viewAngles (float& yaw, float& pitch) const
+{
+    switch (view)
+    {
+        case View::Top:    yaw = 0.0f; pitch = MathConstants<float>::halfPi; break;
+        case View::ThreeD: yaw = camYaw; pitch = camPitch; break;
+        case View::Front:  yaw = 0.0f; pitch = 0.0f; break;
+        case View::Side:   yaw = -MathConstants<float>::halfPi; pitch = 0.0f; break;
+    }
+}
+
+float SceneView::viewScale() const
+{
+    return plot().getWidth() * 0.5f / effRange * (view == View::ThreeD ? 1.0f : 0.95f);
+}
+
+Point<float> SceneView::viewCentre() const
+{
+    auto r = plot();
+    auto c = r.getCentre();
+    if (view == View::ThreeD) c.y += r.getHeight() * 0.1f;
+    return c;
+}
+
+// Orthographic projection: the top view is the plan, 3D turns and tilts it, front and side are elevations.
+Point<float> SceneView::proj (float x, float y, float z) const
+{
+    if (view == View::Top) return toScreen (x, y);
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    const float k = viewScale();
+    const auto c = viewCentre();
+    const float xp = x * std::cos (yaw) - y * std::sin (yaw), yp = x * std::sin (yaw) + y * std::cos (yaw);
+    return { c.x + k * xp, c.y - k * (z * std::cos (pitch) + yp * std::sin (pitch)) };
+}
+
+// The point of the horizontal plane at height z0 under the mouse.
+bool SceneView::screenToPlane (Point<float> s, float z0, float& x, float& y) const
+{
+    if (view == View::Top) { auto w = toWorld (s); x = w.x; y = w.y; return true; }
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    if (std::sin (pitch) < 0.15f) return false;
+    const float k = viewScale();
+    const auto c = viewCentre();
+    const float xp = (s.x - c.x) / k, yv = (c.y - s.y) / k;
+    const float yp = (yv - z0 * std::cos (pitch)) / std::sin (pitch);
+    x = xp * std::cos (yaw) + yp * std::sin (yaw);
+    y = -xp * std::sin (yaw) + yp * std::cos (yaw);
+    return true;
+}
+
+// Front and side views: the point of the vertical plane at this depth under the mouse.
+void SceneView::screenToVertical (Point<float> s, float depth, float& x, float& y, float& z) const
+{
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    const float k = viewScale();
+    const auto c = viewCentre();
+    const float xp = (s.x - c.x) / k;
+    z = (c.y - s.y) / k;
+    x = xp * std::cos (yaw) + depth * std::sin (yaw);
+    y = -xp * std::sin (yaw) + depth * std::cos (yaw);
+}
+
+void SceneView::setWorld (float x, float y, float z)
+{
+    const int sel = ctx.selected;
+    const bool around = (int) p ("formCentre") == 0;
+    float az, el, d;
+    Spatial::toDirection (x, y, z, az, el, d);
+    d = jlimit (0.3f, 100.0f, d);
+    if (sel >= 0 && ! follows (sel)) { set (srcId (sel, "az"), az); set (srcId (sel, "el"), el); set (srcId (sel, "dist"), d); }
+    else if (sel < 0 && ! around)    { set ("az", az); set ("el", el); set ("dist", d); }
+}
+
+float SceneView::targetZ() const
+{
+    auto& e = ctx.proc.engine;
+    return ctx.selected >= 0 ? e.viewSrc[(size_t) ctx.selected][2].load() : e.viewZ.load();
+}
+
+bool SceneView::mouseToWorld (Point<float> s, float z, float& x, float& y) const
+{
+    if (view == View::Front || view == View::Side) return false;
+    if (! screenToPlane (s, z, x, y)) return false;
+    x = jlimit (-200.0f, 200.0f, x); y = jlimit (-200.0f, 200.0f, y);
+    return true;
+}
+
+void SceneView::captureStart()
+{
+    auto& e = ctx.proc.engine;
+    capturing = true; waitingForPlay = false;
+    capT0 = Time::getMillisecondCounterHiRes() * 0.001;
+    capSong = e.viewPlaying.load();
+    capPpq0 = e.viewPpq.load(); capSec0 = e.viewTime.load(); capBpm = e.viewBpm.load();
+    cap.clear();
+    captureAdd();
+    if (onRecordStateChanged) onRecordStateChanged();
+}
+
+void SceneView::captureAdd()
+{
+    float x, y;
+    if (! mouseToWorld (capMouse, capZ, x, y)) return;
+    const float t = (float) (Time::getMillisecondCounterHiRes() * 0.001 - capT0);
+    if (! cap.empty() && t - cap.back().t < 0.008f) return;
+    cap.push_back ({ x, y, capZ, t });
+    ctx.proc.engine.setLive (capSlot, true, x, y, capZ);
+    if ((int) cap.size() >= migr::kMaxGesturePoints) captureFinish (true);
+}
+
+void SceneView::captureFinish (bool keep)
+{
+    ctx.proc.engine.setLive (capSlot, false);
+    const bool was = capturing;
+    capturing = false; waitingForPlay = false;
+    if (keep && was && cap.size() >= 2 && cap.back().t >= 0.25f)
+    {
+        migr::Gesture g;
+        g.pts = cap;
+        g.durSec = cap.back().t;
+        g.beats = (float) (g.durSec * capBpm / 60.0);
+        g.songAligned = capSong;
+        g.startPpq = capPpq0; g.startSec = capSec0;
+        if (capSong && p ("gestSnap") > 0.5f)
+        {
+            // a snapped gesture starts on the nearest bar line
+            const double bpb = jmax (1, ctx.proc.engine.viewBeatsPerBarX4.load()) / 4.0;
+            g.startPpq = std::round (capPpq0 / bpb) * bpb;
+        }
+        recordArmed = false;
+        if (onGesture) onGesture (capSlot, g);
+    }
+    cap.clear();
+    if (onRecordStateChanged) onRecordStateChanged();
+}
+
+void SceneView::mouseDown3 (const MouseEvent& e)
+{
+    if (view == View::ThreeD && (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()))
+    {
+        orbiting = true; orbitStart = e.position; yaw0 = camYaw; pitch0 = camPitch;
+        return;
+    }
+    heightDrag = e.mods.isShiftDown() || e.mods.isAltDown();
+    const int hit = sourceAt (e.position);
+    if (hit >= 0 && ctx.selected != hit && ctx.select) ctx.select (hit);
+    auto& en = ctx.proc.engine;
+    const int sel = ctx.selected;
+    if (sel >= 0) { dragX0 = en.viewSrc[(size_t) sel][0].load(); dragY0 = en.viewSrc[(size_t) sel][1].load(); dragZ0 = en.viewSrc[(size_t) sel][2].load(); }
+    else          { dragX0 = en.viewX.load(); dragY0 = en.viewY.load(); dragZ0 = en.viewZ.load(); }
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    dragDepth0 = dragX0 * std::sin (yaw) + dragY0 * std::cos (yaw);
+    dragParam0 = target ("el").isNotEmpty() ? p (target ("el")) : 0.0f;
+    dragSource = hit;
+    if (hit >= 0)
+    {
+        dragStartAngle = std::atan2 (dragX0 - en.viewX.load(), dragY0 - en.viewY.load()) * 57.2958f;
+        dragStartOffset = p (srcId (hit, "off"));
+    }
+    dragging = true;
+    gesture (true);
+}
+
+void SceneView::mouseDrag3 (const MouseEvent& e)
+{
+    if (orbiting)
+    {
+        camYaw = yaw0 + (e.position.x - orbitStart.x) * 0.01f;
+        camPitch = jlimit (0.12f, 1.5f, pitch0 + (e.position.y - orbitStart.y) * 0.01f);
+        repaint();
+        return;
+    }
+    if (! dragging) return;
+    auto& en = ctx.proc.engine;
+    const int sel = ctx.selected;
+    const bool around = (int) p ("formCentre") == 0;
+    const bool formation = sel < 0 ? around : follows (sel);
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    const float mPerPx = 1.0f / (viewScale() * jmax (0.2f, std::cos (pitch)));
+    const float dy = (float) e.getDistanceFromDragStartY();
+    if (heightDrag)
+    {
+        if (formation)
+        {
+            // the formation's height (or the group's elevation): same as Alt-drag in the top view
+            const auto id = target ("el");
+            if (id == "formHeight") set (id, dragParam0 - dy * mPerPx);
+            else set (id, jlimit (-90.0f, 90.0f, dragParam0 - dy * 0.5f));
+        }
+        else setWorld (dragX0, dragY0, dragZ0 - dy * mPerPx);
+        return;
+    }
+    float x, y, z = dragZ0;
+    if (view == View::ThreeD) { if (! screenToPlane (e.position, dragZ0, x, y)) return; }
+    else screenToVertical (e.position, dragDepth0, x, y, z);
+    if (! formation) { setWorld (x, y, z); return; }
+    const float cx = en.viewX.load(), cy = en.viewY.load();
+    set ("formRadius", jlimit (0.3f, 60.0f, std::sqrt ((x - cx) * (x - cx) + (y - cy) * (y - cy))));
+    if (dragSource >= 0 && follows (dragSource) && view == View::ThreeD)
+    {
+        const float ang = std::atan2 (x - cx, y - cy) * 57.2958f;
+        float off = dragStartOffset + (ang - dragStartAngle);
+        off -= 360.0f * std::round (off / 360.0f);
+        set (srcId (dragSource, "off"), off);
+    }
+}
+
 int SceneView::pointAt (Point<float> s) const
 {
     auto pts = ctx.proc.getPath();
@@ -547,7 +762,7 @@ int SceneView::sourceAt (Point<float> s) const
     for (int i = 0; i < migr::kMaxSources; ++i)
     {
         if (! e.viewSrcOn[(size_t) i].load()) continue;
-        const float d = toScreen (e.viewSrc[(size_t) i][0].load(), e.viewSrc[(size_t) i][1].load()).getDistanceFrom (s);
+        const float d = proj (e.viewSrc[(size_t) i][0].load(), e.viewSrc[(size_t) i][1].load(), e.viewSrc[(size_t) i][2].load()).getDistanceFrom (s);
         if (d < bd) { bd = d; best = i; }
     }
     return best;
@@ -582,6 +797,20 @@ void SceneView::setFromScreen (Point<float> s)
 
 void SceneView::mouseDown (const MouseEvent& e)
 {
+    if (recordArmed && ! swarm && e.mods.isLeftButtonDown() && ! isCapturing())
+    {
+        capMouse = e.position;
+        capSlot = gestureSlot (ctx);
+        capZ = targetZ();
+        if ((int) p ("gestStart") == 1 && ! ctx.proc.engine.viewPlaying.load())
+        {
+            waitingForPlay = true;
+            if (onRecordStateChanged) onRecordStateChanged();
+        }
+        else captureStart();
+        return;
+    }
+    if (view != View::Top) { mouseDown3 (e); return; }
     heightDrag = e.mods.isAltDown() || e.mods.isRightButtonDown();
     dragSource = -1;
     if (! heightDrag && drawnEditable())
@@ -623,6 +852,8 @@ void SceneView::mouseDown (const MouseEvent& e)
 
 void SceneView::mouseDrag (const MouseEvent& e)
 {
+    if (isCapturing()) { capMouse = e.position; if (capturing) captureAdd(); return; }
+    if (view != View::Top) { mouseDrag3 (e); return; }
     if (dragPoint >= 0)
     {
         auto pts = ctx.proc.getPath();
@@ -654,6 +885,8 @@ void SceneView::mouseDrag (const MouseEvent& e)
 
 void SceneView::mouseUp (const MouseEvent&)
 {
+    if (isCapturing()) { captureFinish (true); return; }
+    orbiting = false;
     if (dragging) gesture (false);
     dragging = false;
     dragPoint = -1;
@@ -662,6 +895,8 @@ void SceneView::mouseUp (const MouseEvent&)
 
 void SceneView::mouseDoubleClick (const MouseEvent& e)
 {
+    if (view == View::ThreeD && sourceAt (e.position) < 0) { camYaw = -0.49f; camPitch = 0.49f; repaint(); return; }
+    if (view != View::Top) return;
     if (! drawnEditable()) return;
     const int i = pointAt (e.position);
     if (i < 0) return;
@@ -699,6 +934,14 @@ void SceneView::focusGained (FocusChangeType)
 
 bool SceneView::keyPressed (const KeyPress& k)
 {
+    if (! swarm && (k.getKeyCode() == 'R' || k.getKeyCode() == 'r') && ! k.getModifiers().isAnyModifierKeyDown())
+    {
+        if (isCapturing()) captureFinish (true);
+        else recordArmed = ! recordArmed;
+        if (onRecordStateChanged) onRecordStateChanged();
+        repaint();
+        return true;
+    }
     const bool fine = k.getModifiers().isShiftDown();
     const auto kc = k.getKeyCode();
     auto nudge = [this] (const String& id, float v)
@@ -759,6 +1002,13 @@ void SceneView::updateDescription()
 
 void SceneView::timerCallback()
 {
+    if (waitingForPlay && ctx.proc.engine.viewPlaying.load()) captureStart();
+    if (capturing)
+    {
+        captureAdd();
+        // recorded on host play: stopping the host ends the take
+        if (capSong && ! ctx.proc.engine.viewPlaying.load()) captureFinish (true);
+    }
     if (ctx.settings.reducedMotion && (++frame % 3) != 0) return;
     if ((++frame % 15) == 0 && hasKeyboardFocus (false)) updateDescription();
     repaint();
@@ -766,6 +1016,7 @@ void SceneView::timerCallback()
 
 void SceneView::paint (Graphics& g)
 {
+    if (view != View::Top) { paint3 (g); return; }
     const auto& t = ctx.lnf.theme();
     auto& e = ctx.proc.engine;
     auto r = plot();
@@ -828,7 +1079,8 @@ void SceneView::paint (Graphics& g)
 
     // formation centre and its path
     const Point<float> centre = toScreen (e.viewX.load(), e.viewY.load());
-    if (! prm.formAroundYou && prm.pathMode != migr::PathFree)
+    if (! prm.formAroundYou && prm.pathMode == migr::PathGesture) drawGesture (g, 0, t.space);
+    else if (! prm.formAroundYou && prm.pathMode != migr::PathFree)
         drawPath ({ prm.az, prm.el, prm.dist, prm.pathSize, prm.seed, prm.loopDrawn }, prm.pathMode, t.space.withAlpha (0.8f));
     if (prm.formation == migr::FormCircle && prm.formSpread >= 0.999f)
     {
@@ -849,7 +1101,8 @@ void SceneView::paint (Graphics& g)
     if (sel >= 0 && ! follows (sel))
     {
         const auto& sp = prm.src[(size_t) sel];
-        if (sp.pathMode != migr::PathFree)
+        if (sp.pathMode == migr::PathGesture) drawGesture (g, sel + 1, sourceColour (sel, t));
+        else if (sp.pathMode != migr::PathFree)
             drawPath ({ sp.az, sp.el, sp.dist, prm.pathSize, prm.seed + sel * 17, prm.loopDrawn }, sp.pathMode, sourceColour (sel, t).withAlpha (0.85f));
     }
     if (drawnEditable())
@@ -976,7 +1229,310 @@ void SceneView::paint (Graphics& g)
     else if (sel < 0) legend = "Click a source to select it  |  Drag: formation radius" + String (prm.formAroundYou ? "" : " / centre") + "  |  Alt-drag: height  |  Wheel: distance";
     else if (follows (sel)) legend = "Drag source " + String (sel + 1) + ": its place in the formation  |  Alt-drag: height  |  [ ]: other sources";
     else legend = "Drag: source " + String (sel + 1) + " direction and distance  |  Alt-drag: height  |  Wheel: distance  |  [ ]: other sources";
+    if (recordArmed && ! isCapturing()) legend = "Recording armed: hold the mouse and move" + String ((int) p ("gestStart") == 1 ? " (starts when the host plays)" : "") + "  |  R: cancel";
     g.drawText (legend, getLocalBounds().removeFromBottom (24).reduced (14, 0), Justification::centredLeft);
+    drawRecordBanner (g);
+    focusRing (g, *this, t);
+}
+
+void SceneView::drawRecordBanner (Graphics& g)
+{
+    if (! recordArmed && ! isCapturing()) return;
+    const auto& t = ctx.lnf.theme();
+    auto& e = ctx.proc.engine;
+    String line1, line2;
+    if (capturing)
+    {
+        const float sec = cap.empty() ? 0.0f : cap.back().t;
+        const double bpb = jmax (1, e.viewBeatsPerBarX4.load()) / 4.0;
+        line1 = "Recording  " + String (sec, 1) + " s";
+        line2 = String (sec * capBpm / 60.0 / bpb, 1) + " bars at " + String (roundToInt (capBpm)) + " BPM  ·  release to stop";
+    }
+    else if (waitingForPlay) { line1 = "Waiting for the host to play"; line2 = "keep the mouse button down, press play"; }
+    else
+    {
+        line1 = "Record armed";
+        line2 = (view == View::Front || view == View::Side) ? String ("switch to Top or 3D to record") : String ("hold the mouse and move the source");
+    }
+    auto box = Rectangle<float> (14, 10, 300, 52);
+    g.setColour (t.panel.withAlpha (0.95f));
+    g.fillRoundedRectangle (box, 8.0f);
+    g.setColour (t.line);
+    g.drawRoundedRectangle (box, 8.0f, 1.0f);
+    const bool blink = capturing && ((Time::getMillisecondCounter() / 400) % 2 == 0);
+    g.setColour (Colour (0xffff6b5e).withAlpha (capturing ? (blink ? 1.0f : 0.5f) : 1.0f));
+    g.fillEllipse (Rectangle<float> (12, 12).withCentre ({ box.getX() + 18, box.getY() + 18 }));
+    g.setColour (t.text);
+    g.setFont (ctx.settings.body (13.0f).boldened());
+    g.drawText (line1, box.withTrimmedLeft (32).withHeight (28).translated (0, 4), Justification::centredLeft);
+    g.setColour (t.dim);
+    g.setFont (ctx.settings.mono (11.0f));
+    g.drawText (line2, box.withTrimmedLeft (32).withTrimmedTop (28), Justification::centredLeft);
+}
+
+// A recorded gesture: its trace, a dot on each beat (they bunch up where you moved slowly) and the bars.
+void SceneView::drawGesture (Graphics& g, int slot, Colour col)
+{
+    const auto& G = ctx.proc.gestureRef (slot);
+    const auto& t = ctx.lnf.theme();
+    if (G.pts.size() < 2)
+    {
+        if (recordArmed || isCapturing()) return;
+        g.setColour (t.dim);
+        g.setFont (ctx.settings.body (14.0f));
+        g.drawText ("No gesture yet: press Record (or R), then hold the mouse and move.", plot().withTrimmedTop (plot().getHeight() * 0.62f).withHeight (20), Justification::centred);
+        return;
+    }
+    Path path;
+    for (size_t i = 0; i < G.pts.size(); ++i)
+    {
+        const auto s = proj (G.pts[i].x, G.pts[i].y, G.pts[i].z);
+        if (i == 0) path.startNewSubPath (s); else path.lineTo (s);
+    }
+    g.setColour (col.withAlpha (0.8f));
+    g.strokePath (path, PathStrokeType (2.0f));
+    const double bpb = jmax (1, ctx.proc.engine.viewBeatsPerBarX4.load()) / 4.0;
+    double beats = G.beats > 0.0f ? G.beats : G.durSec * 2.0;
+    beats = p ("gestSnap") > 0.5f ? jmax (1.0, std::round (beats / bpb)) * bpb : jmax (1.0, std::round (beats));
+    const int nb = jmin (256, (int) beats);
+    g.setFont (ctx.settings.mono (11.0f));
+    for (int k = 0; k < nb; ++k)
+    {
+        const float tt = (float) k / (float) nb * G.durSec;
+        size_t lo = 0;
+        while (lo + 1 < G.pts.size() && G.pts[lo + 1].t <= tt) ++lo;
+        const auto& a = G.pts[lo];
+        const auto& b = G.pts[jmin (lo + 1, G.pts.size() - 1)];
+        const float f = b.t > a.t ? (tt - a.t) / (b.t - a.t) : 0.0f;
+        const auto s = proj (a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f);
+        const bool bar = std::fmod ((double) k, bpb) < 0.01;
+        const float d = bar ? 10.0f : 6.0f;
+        g.setColour (bar ? col : t.bg);
+        g.fillEllipse (Rectangle<float> (d, d).withCentre (s));
+        g.setColour (col);
+        g.drawEllipse (Rectangle<float> (d, d).withCentre (s), 1.5f);
+        if (bar) g.drawText ("bar " + String ((int) (k / bpb) + 1), Rectangle<float> (s.x + 8, s.y - 18, 60, 14), Justification::left);
+    }
+}
+
+// 3D, front and side views: same scene, projected; drag moves on the floor (3D) or in the
+// vertical plane (front / side), Shift-drag sets the height, right-drag turns the 3D view.
+void SceneView::paint3 (Graphics& g)
+{
+    const auto& t = ctx.lnf.theme();
+    auto& e = ctx.proc.engine;
+    auto r = plot();
+    const int sel = ctx.selected;
+    {
+        const bool stadium = swarm && p ("swarmOn") > 0.5f && (int) p ("swarmLayout") == migr::LayoutStadium;
+        effRange = stadium ? jmax (range, p ("stadiumSize") * 0.62f) : range;
+    }
+    const float R = effRange;
+    auto circle = [&] (float rad, float el, Colour col, float w)
+    {
+        Path pth;
+        for (int i = 0; i <= 96; ++i)
+        {
+            const float a = MathConstants<float>::twoPi * (float) i / 96.0f;
+            const float rr = rad * std::cos (el * 0.0174533f);
+            const auto s = proj (rr * std::sin (a), rr * std::cos (a), rad * std::sin (el * 0.0174533f));
+            if (i == 0) pth.startNewSubPath (s); else pth.lineTo (s);
+        }
+        g.setColour (col);
+        g.strokePath (pth, PathStrokeType (w));
+    };
+    // floor
+    g.setFont (ctx.settings.mono (11.0f));
+    for (float f : { 0.25f, 0.5f, 1.0f })
+    {
+        circle (R * f, 0.0f, t.line, f == 1.0f ? 1.5f : 1.0f);
+        const auto s = proj (0.0f, -R * f, 0.0f);
+        g.setColour (t.dim);
+        g.drawText (String (R * f, R * f < 10 ? 1 : 0) + " m", Rectangle<float> (s.x + 4, s.y, 60, 14), Justification::left);
+    }
+    g.setColour (t.line);
+    { auto a = proj (-R, 0, 0), b = proj (R, 0, 0); g.drawLine ({ a, b }, 1.0f); }
+    { auto a = proj (0, -R, 0), b = proj (0, R, 0); g.drawLine ({ a, b }, 1.0f); }
+    if (view != View::ThreeD)
+    {
+        // front / side: a height scale on the vertical axis
+        auto a = proj (0, 0, -R * 0.5f), b = proj (0, 0, R * 0.9f);
+        g.drawLine ({ a, b }, 1.0f);
+        g.setColour (t.dim);
+        for (float h : { -R * 0.25f, R * 0.25f, R * 0.5f, R * 0.75f })
+        {
+            auto s = proj (0, 0, h);
+            g.drawLine (s.x - 4, s.y, s.x + 4, s.y, 1.0f);
+            g.drawText ((h > 0 ? "+" : "") + String (h, h < 10 ? 1 : 0) + " m", Rectangle<float> (s.x + 6, s.y - 7, 60, 14), Justification::left);
+        }
+    }
+    {
+        const auto s = view == View::Side ? proj (0, R * 1.02f, 0) : proj (0, R * 1.06f, 0);
+        g.setColour (t.dim);
+        g.setFont (ctx.settings.display (11.0f));
+        g.drawText (view == View::Front ? "FRONT (seen from behind)" : "FRONT", Rectangle<float> (s.x - 90, s.y - 16, 180, 14), Justification::centred);
+    }
+    // speakers on a sphere, and a dome when the output has height
+    if (auto* L = ctx.proc.activeLayout())
+    {
+        bool height = L->kind == Spatial::Kind::ambisonics || L->kind == Spatial::Kind::binaural || ! L->flat;
+        if (height && view == View::ThreeD)
+        {
+            const Colour dome = t.space.withAlpha (0.16f);
+            circle (R * 0.96f, 30.0f, dome, 1.0f);
+            circle (R * 0.96f, 60.0f, dome, 1.0f);
+            for (int k = 0; k < 8; ++k)
+            {
+                Path m;
+                const float a = MathConstants<float>::twoPi * (float) k / 8.0f;
+                for (int i = 0; i <= 18; ++i)
+                {
+                    const float el = (float) i * 5.0f * 0.0174533f, rr = R * 0.96f * std::cos (el);
+                    const auto s = proj (rr * std::sin (a), rr * std::cos (a), R * 0.96f * std::sin (el));
+                    if (i == 0) m.startNewSubPath (s); else m.lineTo (s);
+                }
+                g.setColour (dome);
+                g.strokePath (m, PathStrokeType (1.0f));
+            }
+        }
+        if (L->kind == Spatial::Kind::speakers || L->kind == Spatial::Kind::stereo)
+            for (auto& s : L->speakers)
+            {
+                const float rr = R * 0.96f * std::cos (s.el * 0.0174533f);
+                const auto q = proj (rr * std::sin (s.az * 0.0174533f), rr * std::cos (s.az * 0.0174533f), R * 0.96f * std::sin (s.el * 0.0174533f));
+                auto box = Rectangle<float> (10.0f, 10.0f).withCentre (q);
+                const Colour col = s.el > 5.0f ? Colour (0xffc9b6ff) : t.dim;
+                g.setColour (t.panel); g.fillRoundedRectangle (box, 2.0f);
+                g.setColour (col); g.drawRoundedRectangle (box, 2.0f, 1.3f);
+            }
+    }
+
+    migr::Params prm;
+    ctx.proc.readParams (prm);
+    auto pts = ctx.proc.getPath();
+    auto drawPath = [&] (const migr::PathShape& S, int mode, Colour col)
+    {
+        Path path;
+        for (int i = 0; i <= 160; ++i)
+        {
+            float q[3];
+            migr::Engine::pathPosition (S, pts.data(), (int) pts.size(), mode, i / 160.0, q);
+            const auto s = proj (q[0], q[1], q[2]);
+            if (i == 0) path.startNewSubPath (s); else path.lineTo (s);
+        }
+        Path dashed; const float dash[] = { 6.0f, 5.0f };
+        PathStrokeType (2.0f).createDashedStroke (dashed, path, dash, 2);
+        g.setColour (col);
+        g.fillPath (dashed);
+    };
+    if (! prm.formAroundYou && prm.pathMode == migr::PathGesture) drawGesture (g, 0, t.space);
+    else if (! prm.formAroundYou && prm.pathMode != migr::PathFree)
+        drawPath ({ prm.az, prm.el, prm.dist, prm.pathSize, prm.seed, prm.loopDrawn }, prm.pathMode, t.space.withAlpha (0.8f));
+    if (sel >= 0 && ! follows (sel))
+    {
+        const auto& sp = prm.src[(size_t) sel];
+        if (sp.pathMode == migr::PathGesture) drawGesture (g, sel + 1, sourceColour (sel, t));
+        else if (sp.pathMode != migr::PathFree)
+            drawPath ({ sp.az, sp.el, sp.dist, prm.pathSize, prm.seed + sel * 17, prm.loopDrawn }, sp.pathMode, sourceColour (sel, t).withAlpha (0.85f));
+    }
+
+    // swarm
+    if (prm.swarmOn)
+        for (int k = 0; k < migr::kMaxAgents; ++k)
+        {
+            if (! e.viewAgentOn[(size_t) k].load()) continue;
+            const auto s = proj (e.viewAgent[(size_t) k][0].load(), e.viewAgent[(size_t) k][1].load(), e.viewAgent[(size_t) k][2].load());
+            if (! getLocalBounds().toFloat().contains (s)) continue;
+            const int src = e.viewAgentSrc[(size_t) k].load();
+            g.setColour ((src >= 0 ? sourceColour (src, t) : t.space).withAlpha (0.85f));
+            g.fillEllipse (Rectangle<float> (4.0f, 4.0f).withCentre (s));
+        }
+
+    // listener
+    {
+        const auto c = proj (0, 0, 0), nose = proj (0, R * 0.06f, 0);
+        g.setColour (t.panel);
+        g.fillEllipse (Rectangle<float> (24, view == View::ThreeD ? 15.0f : 24.0f).withCentre (c));
+        g.setColour (t.text);
+        g.drawEllipse (Rectangle<float> (24, view == View::ThreeD ? 15.0f : 24.0f).withCentre (c), 1.5f);
+        g.drawLine ({ c, nose }, 1.5f);
+    }
+
+    // sources: far ones first, each with a stem down to its shadow on the floor
+    const bool hear = prm.leadOn || ! prm.swarmOn;
+    float yaw, pitch;
+    viewAngles (yaw, pitch);
+    std::vector<std::pair<float, int>> order;
+    for (int i = 0; i < migr::kMaxSources; ++i)
+        if (e.viewSrcOn[(size_t) i].load())
+        {
+            const float x = e.viewSrc[(size_t) i][0].load(), y = e.viewSrc[(size_t) i][1].load(), z = e.viewSrc[(size_t) i][2].load();
+            const float depth = (x * std::sin (yaw) + y * std::cos (yaw)) * std::cos (pitch) - z * std::sin (pitch);
+            order.push_back ({ depth, i });
+        }
+    std::sort (order.begin(), order.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+    for (auto& [depth, i] : order)
+    {
+        const float x = e.viewSrc[(size_t) i][0].load(), y = e.viewSrc[(size_t) i][1].load(), z = e.viewSrc[(size_t) i][2].load();
+        const auto col = sourceColour (i, t).withMultipliedAlpha (hear ? 1.0f : 0.45f);
+        const auto s = proj (x, y, z), floor = proj (x, y, 0.0f);
+        const bool isSel = i == sel;
+        if (view == View::ThreeD)
+        {
+            g.setColour (col.withAlpha (0.25f));
+            g.fillEllipse (Rectangle<float> (20, 9).withCentre (floor));
+        }
+        Path stem; stem.startNewSubPath (floor); stem.lineTo (s);
+        Path dashed; const float d2[] = { 3.0f, 3.0f };
+        PathStrokeType (1.2f).createDashedStroke (dashed, stem, d2, 2);
+        g.setColour (col.withAlpha (0.8f));
+        g.fillPath (dashed);
+        float az, el, d;
+        Spatial::toDirection (x, y, z, az, el, d);
+        if (isSel && view == View::ThreeD && std::abs (el) > 1.0f)
+        {
+            // the elevation: an arc from the floor up to the source, at its distance
+            Path arc;
+            const int steps = 24;
+            for (int k = 0; k <= steps; ++k)
+            {
+                const float ee = el * (float) k / (float) steps * 0.0174533f;
+                float px, py, pz;
+                Spatial::toXYZ (az, ee * 57.2958f, d, px, py, pz);
+                const auto q = proj (px, py, pz);
+                if (k == 0) arc.startNewSubPath (q); else arc.lineTo (q);
+            }
+            g.setColour (col);
+            g.strokePath (arc, PathStrokeType (2.0f));
+        }
+        g.setColour (col.withAlpha (isSel ? 0.25f : 0.12f));
+        g.fillEllipse (Rectangle<float> (isSel ? 40.0f : 30.0f, isSel ? 40.0f : 30.0f).withCentre (s));
+        const auto orb = Rectangle<float> (22, 22).withCentre (s);
+        g.setColour (col);
+        g.fillEllipse (orb);
+        g.setColour (t.light ? Colours::white : t.bg);
+        g.setFont (ctx.settings.mono (12.0f).boldened());
+        g.drawText (String (i + 1), orb, Justification::centred);
+        if (isSel)
+        {
+            g.setColour (t.text);
+            g.drawEllipse (orb.expanded (5.0f), 1.5f);
+            const String deg (CharPointer_UTF8 ("\xc2\xb0"));
+            g.setColour (col);
+            g.setFont (ctx.settings.mono (12.0f));
+            g.drawText ("az " + String (roundToInt (az)) + deg + "  el " + String (roundToInt (el)) + deg + "  " + String (d, 1) + " m",
+                        Rectangle<float> (s.x + 18, s.y - 22, 260, 16), Justification::left);
+        }
+    }
+
+    g.setColour (t.dim);
+    g.setFont (ctx.settings.body (12.5f));
+    String legend;
+    if (view == View::ThreeD) legend = "Drag: move on the floor  |  Shift-drag: height  |  Right-drag: turn the view  |  Double-click: reset view  |  Wheel: distance";
+    else legend = "Drag: move sideways and up/down  |  Shift-drag: height  |  Wheel: distance";
+    if (recordArmed && ! isCapturing()) legend = "Recording armed: hold the mouse and move  |  R: cancel";
+    g.drawText (legend, getLocalBounds().removeFromBottom (24).reduced (14, 0), Justification::centredLeft);
+    drawRecordBanner (g);
     focusRing (g, *this, t);
 }
 
@@ -1354,6 +1910,461 @@ void Overlay::resized()
     close.setBounds (body.getRight() - 110, body.getY() + 16, 90, 32);
 }
 
+//==============================================================================
+namespace
+{
+    // A table cell you can type in: numbers are checked and clamped, names kept short.
+    class CellEditor : public Label
+    {
+    public:
+        CellEditor() { setEditable (true, true, false); setJustificationType (Justification::centredRight); }
+        std::function<void (const String&)> onCommit;
+        void textWasEdited() override { if (onCommit) onCommit (getText()); }
+    };
+    class CellButton : public TextButton
+    {
+    public:
+        using TextButton::TextButton;
+    };
+    class CellToggle : public ToggleButton {};
+
+    enum SpkCol { cOut = 1, cName, cAz, cEl, cDist, cDelay, cGain, cLfe, cPing, cDel };
+}
+
+SpeakerEditor::SpeakerEditor (Ctx& c) : Overlay (c, "Your speakers")
+{
+    auto& h = table.getHeader();
+    h.addColumn ("Out", cOut, 50);
+    h.addColumn ("Name", cName, 120);
+    h.addColumn ("Azimuth", cAz, 76);
+    h.addColumn ("Elevation", cEl, 76);
+    h.addColumn ("Distance m", cDist, 84);
+    h.addColumn ("Delay ms", cDelay, 76);
+    h.addColumn ("Trim dB", cGain, 70);
+    h.addColumn ("LFE", cLfe, 44);
+    h.addColumn ("", cPing, 56);
+    h.addColumn ("", cDel, 40);
+    table.setModel (this);
+    table.setRowHeight (28);
+    table.setTitle ("Speakers");
+    table.setColour (ListBox::backgroundColourId, ctx.lnf.theme().bg);
+    addAndMakeVisible (table);
+
+    for (auto* b : { &add, &ring, &dome, &startFrom, &importB, &exportB, &apply, &revert })
+        addAndMakeVisible (b);
+    addAndMakeVisible (manual);
+    nameLabel.setText ("Name", dontSendNotification);
+    addAndMakeVisible (nameLabel);
+    name.setTitle ("Layout name");
+    addAndMakeVisible (name);
+    check.setJustificationType (Justification::topLeft);
+    check.setFont (ctx.settings.body (13.0f));
+    addAndMakeVisible (check);
+    manual.setTooltip ("Off: delays and gains are set from the distances (all speakers aligned to the farthest). On: you set them.");
+
+    add.onClick = [this]
+    {
+        if (sp.size() >= 64) return;
+        Spatial::Speaker s; s.channel = nextChannel(); s.az = 0; s.el = 0; s.distance = sp.empty() ? 2.0f : sp.back().distance;
+        if (manual.getToggleState()) s.delayMs = 0.0f;
+        sp.push_back (s); changed();
+    };
+    ring.onClick = [this]
+    {
+        PopupMenu m;
+        for (int n : { 4, 5, 6, 8, 10, 12, 16, 24 }) m.addItem (n, String (n) + " speakers at ear level");
+        m.addSeparator();
+        for (int n : { 4, 6, 8 }) m.addItem (100 + n, String (n) + " speakers at +45 degrees");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&ring), [this] (int r)
+        {
+            if (r > 0 && r < 100) addRing (r, 0.0f);
+            else if (r > 100) addRing (r - 100, 45.0f);
+        });
+    };
+    dome.onClick = [this]
+    {
+        PopupMenu m;
+        m.addItem (1, "8 + 4 (ring and 4 above)");
+        m.addItem (2, "12 + 6 + 1 (two rings and the top)");
+        m.addItem (3, "16 + 8 + 1");
+        m.addItem (4, "8 + 8 + 4 + 1 (one ring below ear level)");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&dome), [this] (int r)
+        {
+            if (r == 1) { addRing (8, 0); addRing (4, 45); }
+            if (r == 2) { addRing (12, 0); addRing (6, 45); addRing (1, 90); }
+            if (r == 3) { addRing (16, 0); addRing (8, 45); addRing (1, 90); }
+            if (r == 4) { addRing (8, -30); addRing (8, 0); addRing (4, 45); addRing (1, 90); }
+        });
+    };
+    startFrom.onClick = [this]
+    {
+        PopupMenu m;
+        m.addItem (1, "The current output layout");
+        m.addItem (2, "Empty");
+        for (int i = 2; i < Spatial::outputCustom; ++i)
+            if (auto L = Spatial::build (i, false); L != nullptr && L->kind == Spatial::Kind::speakers)
+                m.addItem (10 + i, Spatial::outputNames[i]);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&startFrom), [this] (int r)
+        {
+            if (r == 0) return;
+            const Spatial::Layout* L = nullptr;
+            std::shared_ptr<const Spatial::Layout> keep;
+            if (r == 1) L = ctx.proc.activeLayout();
+            if (r >= 10) { keep = Spatial::build (r - 10, false); L = keep.get(); name.setText (Spatial::outputNames[r - 10]); }
+            sp.clear();
+            if (L != nullptr && (L->kind == Spatial::Kind::speakers || L->kind == Spatial::Kind::stereo))
+            {
+                for (auto s : L->speakers) { if (s.distance <= 0.0f) s.distance = 2.0f; sp.push_back (s); }
+                if (L->lfeChannel >= 0) { Spatial::Speaker l; l.lfe = true; l.channel = L->lfeChannel; l.name = "LFE"; sp.push_back (l); }
+            }
+            std::sort (sp.begin(), sp.end(), [] (auto& a, auto& b) { return a.channel < b.channel; });
+            setManual (false);
+            changed();
+        });
+    };
+    importB.onClick = [this]
+    {
+        chooser = std::make_unique<FileChooser> ("Import a speaker layout (Migrations or IEM JSON)", File(), "*.json");
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (! f.existsAsFile() || f.getSize() > 1000000) return;
+            std::vector<Spatial::Speaker> in; std::string nm, err;
+            if (! Spatial::parseLayoutJson (f.loadFileAsString().toStdString(), in, nm, err)) { check.setText ("Could not import: " + String (err), dontSendNotification); return; }
+            sp = in;
+            name.setText (nm.empty() ? f.getFileNameWithoutExtension() : String (nm));
+            bool man = false; for (auto& s : sp) if (s.delayMs >= 0.0f) man = true;
+            manual.setToggleState (man, dontSendNotification);
+            changed();
+        });
+    };
+    exportB.onClick = [this]
+    {
+        chooser = std::make_unique<FileChooser> ("Export the speaker layout", File(), "*.json");
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting, [this] (const FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (f == File()) return;
+            f.withFileExtension ("json").replaceWithText (Spatial::layoutToJson (sp, name.getText().toStdString()));
+        });
+    };
+    apply.onClick = [this]
+    {
+        String err;
+        if (ctx.proc.setCustomLayout (sp, name.getText(), err)) { ctx.hint ("Speakers applied: the output now uses " + name.getText() + "."); changed(); }
+        else check.setText ("Not applied: " + err, dontSendNotification);
+    };
+    revert.onClick = [this] { load(); };
+    manual.onClick = [this] { setManual (manual.getToggleState()); };
+    load();
+}
+
+void SpeakerEditor::load()
+{
+    sp = ctx.proc.customSpeakers();
+    name.setText (ctx.proc.customName().isEmpty() ? String ("My speakers") : ctx.proc.customName());
+    if (sp.empty())
+        if (auto* L = ctx.proc.activeLayout(); L != nullptr && (L->kind == Spatial::Kind::speakers || L->kind == Spatial::Kind::stereo))
+        {
+            // nothing of your own yet: start from the speakers in use
+            for (auto s : L->speakers) { if (s.distance <= 0.0f) s.distance = 2.0f; sp.push_back (s); }
+            if (L->lfeChannel >= 0) { Spatial::Speaker l; l.lfe = true; l.channel = L->lfeChannel; l.name = "LFE"; sp.push_back (l); }
+            std::sort (sp.begin(), sp.end(), [] (auto& a, auto& b) { return a.channel < b.channel; });
+            name.setText (String (L->name));
+        }
+    bool man = false;
+    for (auto& s : sp) if (s.delayMs >= 0.0f && ! s.lfe) man = true;
+    manual.setToggleState (man, dontSendNotification);
+    changed();
+}
+
+int SpeakerEditor::nextChannel() const
+{
+    std::set<int> used;
+    for (auto& s : sp) used.insert (s.channel);
+    for (int c = 0; c < Spatial::maxChannels; ++c) if (used.count (c) == 0) return c;
+    return 0;
+}
+
+void SpeakerEditor::addRing (int n, float el)
+{
+    const float d = sp.empty() ? 2.0f : sp.back().distance;
+    for (int i = 0; i < n && sp.size() < 64; ++i)
+    {
+        Spatial::Speaker s;
+        s.channel = nextChannel();
+        s.el = el;
+        s.az = n == 1 ? 0.0f : std::fmod (360.0f * (float) i / (float) n + (n % 2 == 0 ? 180.0f / (float) n : 0.0f) + 180.0f, 360.0f) - 180.0f;
+        s.distance = d;
+        if (manual.getToggleState()) s.delayMs = 0.0f;
+        sp.push_back (s);
+    }
+    changed();
+}
+
+void SpeakerEditor::setManual (bool on)
+{
+    manual.setToggleState (on, dontSendNotification);
+    float far = 0.0f;
+    for (auto& s : sp) if (! s.lfe) far = jmax (far, s.distance);
+    for (auto& s : sp)
+    {
+        if (s.lfe) { s.delayMs = -1.0f; continue; }
+        // start from what the automatic mode would do, so switching changes nothing until you edit
+        if (on) { s.delayMs = (far - s.distance) / 343.0f * 1000.0f; s.trimDb += 20.0f * std::log10 (jmax (0.01f, s.distance / jmax (0.01f, far))); }
+        else    { s.trimDb = 0.0f; s.delayMs = -1.0f; }
+    }
+    changed();
+}
+
+void SpeakerEditor::updateColumns()
+{
+    auto& h = table.getHeader();
+    h.setColumnVisible (cDelay, manual.getToggleState());
+    h.setColumnVisible (cGain, manual.getToggleState());
+}
+
+// After any edit: refresh the table and the check.
+void SpeakerEditor::changed()
+{
+    updateColumns();
+    table.updateContent();
+    table.repaint();
+    std::string err;
+    auto test = Spatial::buildCustom (sp, name.getText().toStdString(), err);
+    String c;
+    int real = 0, above = 0, below = 0, lfe = 0;
+    float dmin = 1e9f, dmax = 0.0f;
+    for (auto& s : sp)
+    {
+        if (s.lfe) { ++lfe; continue; }
+        if (s.imaginary) continue;
+        ++real;
+        if (s.el > 5.0f) ++above;
+        if (s.el < -5.0f) ++below;
+        dmin = jmin (dmin, s.distance); dmax = jmax (dmax, s.distance);
+    }
+    if (test == nullptr) c << "X  " << String (err) << "\n";
+    else c << "OK  " << real << " speakers" << (lfe ? " + LFE" : "") << ", outputs 1 to " << test->outChannels << "\n";
+    if (real > 0)
+    {
+        if (above == 0) c << "Flat: sounds above or below are folded onto the ring.\n";
+        else c << "Height: " << above << " speaker" << (above > 1 ? "s" : "") << " above ear level" << (below ? ", " + String (below) + " below." : ". Nothing below: sounds under 0 degrees are folded up.") << "\n";
+    }
+    if (real > 0 && dmax - dmin > 0.05f)
+        c << (manual.getToggleState() ? "Delays and gains: manual." : "Distances differ: delays and gains are aligned to the farthest speaker (" + String (dmax, 2) + " m).") << "\n";
+    if (ctx.proc.customSpeakers().empty() || ctx.proc.customName() != name.getText()) c << "Not applied yet.";
+    check.setText (c, dontSendNotification);
+    repaint();
+}
+
+void SpeakerEditor::paintRowBackground (Graphics& g, int row, int, int, bool)
+{
+    const auto& t = ctx.lnf.theme();
+    g.fillAll (row == dragSpeaker ? t.space.withAlpha (0.18f) : (row % 2 ? t.bg : t.panel.interpolatedWith (t.bg, 0.5f)));
+}
+
+Component* SpeakerEditor::refreshComponentForCell (int row, int col, bool, Component* existing)
+{
+    delete existing;
+    if (row < 0 || row >= (int) sp.size()) return nullptr;
+    auto& s = sp[(size_t) row];
+    const auto& t = ctx.lnf.theme();
+    auto num = [&] (float v, int dec, std::function<void (float)> set) -> Component*
+    {
+        auto* e = new CellEditor();
+        e->setText (String (v, dec), dontSendNotification);
+        e->setFont (ctx.settings.mono (12.5f));
+        e->setColour (Label::textColourId, t.text);
+        e->setColour (Label::outlineColourId, t.line);
+        e->onCommit = [this, set] (const String& txt)
+        {
+            const float v = txt.retainCharacters ("-0123456789.").getFloatValue();
+            if (std::isfinite (v)) set (v);
+            MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this)] { if (sp) sp->changed(); });
+        };
+        return e;
+    };
+    switch (col)
+    {
+        case cOut:  return num ((float) s.channel + 1.0f, 0, [this, row] (float v) { sp[(size_t) row].channel = jlimit (0, Spatial::maxChannels - 1, (int) v - 1); });
+        case cName:
+        {
+            auto* e = new CellEditor();
+            e->setJustificationType (Justification::centredLeft);
+            e->setText (String (s.name), dontSendNotification);
+            e->setColour (Label::textColourId, t.text);
+            e->setColour (Label::outlineColourId, t.line);
+            e->onCommit = [this, row] (const String& txt) { sp[(size_t) row].name = txt.substring (0, 20).toStdString(); };
+            return e;
+        }
+        case cAz:    if (s.lfe) return nullptr; return num (s.az, 1, [this, row] (float v) { sp[(size_t) row].az = std::fmod (v + 540.0f, 360.0f) - 180.0f; });
+        case cEl:    if (s.lfe) return nullptr; return num (s.el, 1, [this, row] (float v) { sp[(size_t) row].el = jlimit (-90.0f, 90.0f, v); });
+        case cDist:  if (s.lfe) return nullptr; return num (s.distance, 2, [this, row] (float v) { sp[(size_t) row].distance = jlimit (0.1f, 100.0f, v); });
+        case cDelay: if (s.lfe) return nullptr; return num (jmax (0.0f, s.delayMs), 2, [this, row] (float v) { sp[(size_t) row].delayMs = jlimit (0.0f, 300.0f, v); });
+        case cGain:  return num (s.trimDb, 1, [this, row] (float v) { sp[(size_t) row].trimDb = jlimit (-24.0f, 12.0f, v); });
+        case cLfe:
+        {
+            auto* b = new CellToggle();
+            b->setToggleState (s.lfe, dontSendNotification);
+            b->setTitle ("LFE");
+            b->onClick = [this, row, b] { sp[(size_t) row].lfe = b->getToggleState(); MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this)] { if (sp) sp->changed(); }); };
+            return b;
+        }
+        case cPing:
+        {
+            auto* b = new CellButton ("Ping");
+            b->setTitle ("Play a test noise on output " + String (s.channel + 1));
+            b->onClick = [this, row] { ctx.proc.engine.ping (sp[(size_t) row].channel); };
+            return b;
+        }
+        case cDel:
+        {
+            auto* b = new CellButton ("X");
+            b->setTitle ("Remove this speaker");
+            b->onClick = [this, row]
+            {
+                MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this), row]
+                {
+                    if (sp == nullptr || row >= (int) sp->sp.size()) return;
+                    sp->sp.erase (sp->sp.begin() + row);
+                    sp->changed();
+                });
+            };
+            return b;
+        }
+        default: return nullptr;
+    }
+}
+
+Point<float> SpeakerEditor::previewPoint (const Spatial::Speaker& s) const
+{
+    const auto r = previewArea.toFloat().reduced (20);
+    const float k = jmin (r.getWidth(), r.getHeight()) * 0.42f;
+    const float yaw = -0.25f, pitch = 0.77f;       // from behind and above, slightly turned: no speakers hide each other
+    const float a = s.az * 0.0174533f, e = s.el * 0.0174533f;
+    const float x = std::sin (a) * std::cos (e), y = std::cos (a) * std::cos (e), z = std::sin (e);
+    const float xp = x * std::cos (yaw) - y * std::sin (yaw), yp = x * std::sin (yaw) + y * std::cos (yaw);
+    return { r.getCentreX() + k * xp, r.getCentreY() + k * 0.25f - k * (z * std::cos (pitch) + yp * std::sin (pitch)) };
+}
+
+void SpeakerEditor::paint (Graphics& g)
+{
+    Overlay::paint (g);
+    const auto& t = ctx.lnf.theme();
+    g.setColour (t.bg);
+    g.fillRoundedRectangle (previewArea.toFloat(), 6.0f);
+    Spatial::Speaker probe;
+    // floor ring and the +45 degree ring
+    for (float el : { 0.0f, 45.0f })
+    {
+        Path ring;
+        for (int i = 0; i <= 72; ++i)
+        {
+            probe.az = (float) i * 5.0f; probe.el = el;
+            const auto q = previewPoint (probe);
+            if (i == 0) ring.startNewSubPath (q); else ring.lineTo (q);
+        }
+        g.setColour (el == 0.0f ? t.line : t.space.withAlpha (0.2f));
+        g.strokePath (ring, PathStrokeType (1.0f));
+    }
+    probe.az = 0; probe.el = 0;
+    const auto front = previewPoint (probe);
+    g.setColour (t.dim);
+    g.setFont (ctx.settings.display (10.0f));
+    g.drawText ("FRONT", Rectangle<float> (front.x - 30, front.y - 22, 60, 12), Justification::centred);
+    probe.az = 0; probe.el = -90.0f;
+    // listener
+    {
+        Spatial::Speaker c; c.el = 0; c.az = 0;
+        const auto r = previewArea.toFloat().reduced (20);
+        const float k = jmin (r.getWidth(), r.getHeight()) * 0.42f;
+        const Point<float> o (r.getCentreX(), r.getCentreY() + k * 0.25f);
+        g.setColour (t.text);
+        g.drawEllipse (Rectangle<float> (16, 10).withCentre (o), 1.2f);
+    }
+    g.setFont (ctx.settings.mono (10.0f));
+    for (int i = 0; i < (int) sp.size(); ++i)
+    {
+        const auto& s = sp[(size_t) i];
+        if (s.lfe) continue;
+        const auto q = previewPoint (s);
+        const Colour col = i == dragSpeaker ? t.space : (s.el > 5.0f ? Colour (0xffc9b6ff) : t.text);
+        auto box = Rectangle<float> (11, 11).withCentre (q);
+        g.setColour (s.imaginary ? t.bg : t.panel);
+        g.fillRoundedRectangle (box, 2.0f);
+        g.setColour (col);
+        g.drawRoundedRectangle (box, 2.0f, 1.4f);
+        g.drawText (String (s.channel + 1), Rectangle<float> (q.x - 20, q.y - 20, 40, 12), Justification::centred);
+    }
+    g.setColour (t.dim);
+    g.setFont (ctx.settings.body (12.0f));
+    g.drawText ("Drag a speaker: left / right turns it, up / down raises it", previewArea.toFloat().removeFromBottom (18), Justification::centred);
+}
+
+void SpeakerEditor::mouseDown (const MouseEvent& e)
+{
+    dragSpeaker = -1;
+    if (! previewArea.contains (e.getPosition())) return;
+    float best = 12.0f;
+    for (int i = 0; i < (int) sp.size(); ++i)
+    {
+        if (sp[(size_t) i].lfe) continue;
+        const float d = previewPoint (sp[(size_t) i]).getDistanceFrom (e.position);
+        if (d < best) { best = d; dragSpeaker = i; }
+    }
+    if (dragSpeaker >= 0) { dragAz0 = sp[(size_t) dragSpeaker].az; dragEl0 = sp[(size_t) dragSpeaker].el; }
+    repaint();
+}
+
+void SpeakerEditor::mouseDrag (const MouseEvent& e)
+{
+    if (dragSpeaker < 0) return;
+    auto& s = sp[(size_t) dragSpeaker];
+    float az = dragAz0 + (float) e.getDistanceFromDragStartX() * 0.6f;
+    az = std::fmod (az + 540.0f, 360.0f) - 180.0f;
+    s.az = std::round (az);
+    s.el = std::round (jlimit (-90.0f, 90.0f, dragEl0 - (float) e.getDistanceFromDragStartY() * 0.5f));
+    table.updateContent();
+    table.repaintRow (dragSpeaker);
+    repaint (previewArea);
+}
+
+void SpeakerEditor::mouseUp (const MouseEvent&)
+{
+    if (dragSpeaker >= 0) { dragSpeaker = -1; changed(); }
+}
+
+void SpeakerEditor::resized()
+{
+    Overlay::resized();
+    body = getLocalBounds().reduced (30, 24);
+    close.setBounds (body.getRight() - 110, body.getY() + 16, 90, 32);
+    auto r = body.reduced (24, 18);
+    r.removeFromTop (44);
+    auto right = r.removeFromRight (360);
+    r.removeFromRight (16);
+    auto tools = r.removeFromTop (34);
+    for (auto* b : { &add, &ring, &dome, &startFrom })
+        b->setBounds (tools.removeFromLeft (b == &add ? 120 : 96).reduced (3, 0));
+    exportB.setBounds (tools.removeFromRight (90).reduced (3, 0));
+    importB.setBounds (tools.removeFromRight (90).reduced (3, 0));
+    r.removeFromTop (8);
+    auto nm = r.removeFromTop (30);
+    nameLabel.setBounds (nm.removeFromLeft (50));
+    name.setBounds (nm.removeFromLeft (260));
+    r.removeFromTop (8);
+    auto bottom = r.removeFromBottom (30);
+    manual.setBounds (bottom.removeFromLeft (320));
+    table.setBounds (r);
+    previewArea = right.removeFromTop (jmin (320, right.getHeight() / 2 + 40));
+    right.removeFromTop (10);
+    auto act = right.removeFromBottom (34);
+    apply.setBounds (act.removeFromLeft (170).reduced (3, 0));
+    revert.setBounds (act.removeFromLeft (100).reduced (3, 0));
+    check.setBounds (right.reduced (2, 4));
+}
+
 DisplayPanel::DisplayPanel (Ctx& c) : Overlay (c, "Display")
 {
     auto setup = [this] (Label& l, ComboBox& b, const String& name, const StringArray& items, int sel)
@@ -1488,7 +2499,46 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
         const float v = rr[jlimit (0, 5, viewRange.getSelectedItemIndex())];
         scene->range = v; swarmScene->range = v;
     };
-    viewRangeLabel.setText ("View", dontSendNotification);
+    viewRangeLabel.setText ("Range", dontSendNotification);
+    {
+        const char* names[] = { "Top", "3D", "Front", "Side" };
+        const char* hints[] = { "Top view: the plan, easiest to move on the horizontal.",
+                                "3D view: height drawn directly. Drag on the floor, Shift-drag for height, right-drag to turn.",
+                                "Front view: seen from behind the listener. Drag sideways and up / down.",
+                                "Side view: seen from the right. Drag forwards / back and up / down." };
+        for (int i = 0; i < 4; ++i)
+        {
+            auto* b = viewButtons.add (new Hinted<TextButton> (names[i]));
+            b->setClickingTogglesState (false);
+            b->setTitle (String ("View: ") + names[i]);
+            b->setDescription (hints[i]);
+            b->onHint = [this, h = String (hints[i])] { hint (h); };
+            b->onClick = [this, i] { setSceneView ((SceneView::View) i, true); };
+            addAndMakeVisible (b);
+        }
+    }
+    recordBtn.setTitle ("Record a gesture");
+    recordBtn.setDescription ("Arm, then hold the mouse in the scene and move the source. Shortcut: R in the scene.");
+    recordBtn.onClick = [this]
+    {
+        if (scene->isCapturing()) return;
+        scene->recordArmed = ! scene->recordArmed;
+        updateRecordButton();
+        scene->repaint();
+        if (scene->recordArmed) scene->grabKeyboardFocus();
+    };
+    clearGesture.setTitle ("Clear the gesture");
+    clearGesture.onClick = [this] { proc.setGesture (SceneView::gestureSlot (ctx), {}); scene->repaint(); };
+    scene->onRecordStateChanged = [this] { updateRecordButton(); };
+    scene->onGesture = [this] (int slot, const migr::Gesture& g)
+    {
+        proc.setGesture (slot, g);
+        if (slot == 0) { proc.setParam ("formCentre", 1.0f); proc.setParam ("pathMode", (float) migr::PathGesture); }
+        else { proc.setParam (srcId (slot - 1, "follow"), 0.0f); proc.setParam (srcId (slot - 1, "path"), (float) migr::PathGesture); }
+        const double bpb = jmax (1, proc.engine.viewBeatsPerBarX4.load()) / 4.0;
+        hint ("Gesture recorded: " + String (g.durSec, 1) + " s, " + String (g.beats / bpb, 1) + " bars"
+              + (g.songAligned ? String (" (tied to the song position).") : String (".")));
+    };
     clearPath.onClick = [this] { proc.setPath ({}); };
     for (auto* c : std::initializer_list<Component*> { scene.get(), elevation.get(), strip.get(), formationSeg.get(), &viewRange, &viewRangeLabel, &clearPath })
         addAndMakeVisible (c);
@@ -1497,7 +2547,7 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     dopplerT = std::make_unique<ToggleRow> (ctx, "doppler", "Doppler on");
     airT = std::make_unique<ToggleRow> (ctx, "airAbs", "Air absorption");
     reverseT = std::make_unique<ToggleRow> (ctx, "reverse", "Reverse");
-    syncT = std::make_unique<ToggleRow> (ctx, "sync", "Sync");
+    syncT = std::make_unique<ToggleRow> (ctx, "sync", "Speed in bars");
     loopT = std::make_unique<ToggleRow> (ctx, "loopDrawn", "Loop drawn");
     syncDiv = std::make_unique<ChoiceRow> (ctx, "syncDiv", "Sync cycle");
     roomPreset.addItemList (MigrationsProcessor::roomPresetNames(), 1);
@@ -1559,7 +2609,14 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
         flow->add (loadLayout); flow->add (saveLayout);
         outLeft->gap (6);
         outLeft->add (*flow, 32);
+        flow = new Flow(); owned.add (flow);
+        flow->add (editSpeakers);
+        outLeft->gap (6);
+        outLeft->add (*flow, 32);
     }
+    editSpeakers.setTitle ("Edit your own speakers");
+    editSpeakers.setDescription ("A table of your speakers: add, move, ring and dome helpers, test noise, delay and gain.");
+    editSpeakers.onClick = [this] { openSpeakerEditor(); };
     loadLayout.setTitle ("Load a speaker layout file");
     loadLayout.setDescription ("Migrations JSON or IEM AllRADecoder JSON, up to 64 speakers.");
     loadLayout.onClick = [this]
@@ -1644,6 +2701,33 @@ bool Content::drawnPathInUse() const
     return false;
 }
 
+void Content::setSceneView (SceneView::View v, bool byUser)
+{
+    scene->view = v; swarmScene->view = v;
+    for (int i = 0; i < viewButtons.size(); ++i) viewButtons[i]->setToggleState (i == (int) v, dontSendNotification);
+    proc.apvts.state.setProperty ("sceneView", (int) v, nullptr);
+    if (byUser) hint (viewButtons[(int) v]->getDescription());
+    updateVisibility();
+    resized();
+    scene->repaint(); swarmScene->repaint();
+}
+
+void Content::updateRecordButton()
+{
+    if (scene->isCapturing()) recordBtn.setButtonText ("Recording...");
+    else recordBtn.setButtonText (scene->recordArmed ? "Armed (R: cancel)" : "Record gesture");
+    recordBtn.setColour (TextButton::buttonColourId, scene->recordArmed || scene->isCapturing() ? Colour (0xff7a2a22) : lnf.theme().panel);
+}
+
+int64_t Content::computeScenePanelKey() const
+{
+    auto v = [this] (const String& id) { return (int64_t) roundToInt (proc.apvts.getRawParameterValue (id)->load()); };
+    const int s = ctx.selected;
+    int64_t key = (int64_t) (s + 1) + 32 * v ("sync") + 64 * v ("formCentre");
+    key += 1024 * (s < 0 ? v ("pathMode") : v (srcId (s, "path")) + 16 * v (srcId (s, "follow")));
+    return key;
+}
+
 void Content::selectSource (int i)
 {
     ctx.selected = jlimit (-1, migr::kMaxSources - 1, i);
@@ -1674,19 +2758,50 @@ void Content::rebuildSceneRight()
     };
     auto F = [this] () -> Flow& { return *static_cast<Flow*> (sceneOwned.add (new Flow())); };
 
+    scenePanelKey = computeScenePanelKey();
     const int s = ctx.selected;
+    const bool sync = proc.apvts.getRawParameterValue ("sync")->load() > 0.5f;
+    auto gestureRows = [&]
+    {
+        auto& fr = F(); fr.add (recordBtn); fr.add (clearGesture);
+        st.add (fr, kRowH + 4);
+        st.add (C ("gestStart", "Starts"), kRowH);
+        auto& fg = F(); fg.add (T ("gestLoop", "Loop")); fg.add (T ("gestSnap", "Snap to bars")); fg.add (T ("gestPingPong", "Ping-pong"));
+        st.add (fg, kRowH);
+        st.add (R ("gestSmooth", "Smooth"), kRowH);
+        st.add (C ("gestRate", "Playback rate"), kRowH);
+        updateRecordButton();
+    };
+    auto timingRows = [&] (bool group, bool gest)
+    {
+        // a gesture keeps its own timing (Snap and Rate above); the others follow the bars here
+        st.heading ("TIMING");
+        auto& f = F(); f.add (*syncT); f.add (*reverseT);
+        if (! gest) f.add (*loopT);
+        st.add (f, kRowH);
+        if (sync)
+        {
+            if (! gest) st.add (*syncDiv, kRowH);
+            if (group) st.add (C ("formTurnBars", "Formation turn"), kRowH);
+        }
+    };
     if (s < 0)
     {
+        const bool gest = (int) proc.apvts.getRawParameterValue ("pathMode")->load() == migr::PathGesture;
         st.heading ("FORMATION", &C ("formCentre", "Centre", 0));
-        st.add (R ("formRadius", "Radius"), kRowH); st.add (R ("formRotate", "Rotation"), kRowH);
+        st.add (R ("formRadius", "Radius"), kRowH);
+        if (! sync) st.add (R ("formRotate", "Rotation"), kRowH);
         st.add (R ("formSpread", "Spread"), kRowH); st.add (R ("formHeight", "Height"), kRowH);
         st.add (R ("formWobble", "Wobble"), kRowH); st.add (R ("leadDb", "Sources level"), kRowH);
         st.heading ("CENTRE PATH  (centre: on the path)", &C ("pathMode", "Path", 0));
-        st.add (R ("az"), kRowH); st.add (R ("el"), kRowH); st.add (R ("dist"), kRowH);
-        st.add (R ("speed"), kRowH); st.add (R ("pathSize"), kRowH);
-        auto& f = F(); f.add (*reverseT); f.add (*syncT); f.add (*loopT);
-        st.add (f, kRowH);
-        st.add (*syncDiv, kRowH);
+        if (gest) gestureRows();
+        else
+        {
+            st.add (R ("az"), kRowH); st.add (R ("el"), kRowH); st.add (R ("dist"), kRowH);
+            if (! sync) st.add (R ("speed"), kRowH);
+            st.add (R ("pathSize"), kRowH);
+        }
+        timingRows (true, gest);
     }
     else
     {
@@ -1698,10 +2813,15 @@ void Content::rebuildSceneRight()
         f.add (T (id + "follow", "Follows formation")); f.add (T (id + "mute", "Mute")); f.add (T (id + "solo", "Solo"));
         st.add (f, kRowH);
         st.heading ("OWN PATH  (when it does not follow)", &C (id + "path", "Path", 0));
-        st.add (R (id + "az", "Azimuth"), kRowH); st.add (R (id + "el", "Elevation"), kRowH); st.add (R (id + "dist", "Distance"), kRowH);
-        st.add (R (id + "speed", "Speed"), kRowH); st.add (R ("pathSize"), kRowH);
-        auto& f2 = F(); f2.add (*reverseT); f2.add (*syncT); f2.add (*loopT);
-        st.add (f2, kRowH);
+        const bool gest = (int) proc.apvts.getRawParameterValue (id + "path")->load() == migr::PathGesture;
+        if (gest) gestureRows();
+        else
+        {
+            st.add (R (id + "az", "Azimuth"), kRowH); st.add (R (id + "el", "Elevation"), kRowH); st.add (R (id + "dist", "Distance"), kRowH);
+            if (! sync) st.add (R (id + "speed", "Speed"), kRowH);
+            st.add (R ("pathSize"), kRowH);
+        }
+        timingRows (false, gest);
     }
     st.heading ("SOUND", dopplerT.get());
     st.add (R ("dopplerAmount", "Doppler amount"), kRowH); st.add (R ("smoothing"), kRowH);
@@ -1819,6 +2939,8 @@ void Content::updateVisibility()
     const bool s0 = tab == 0, s1 = tab == 1, s2 = tab == 2;
     for (Component* c : std::initializer_list<Component*> { scene.get(), elevation.get(), strip.get(), formationSeg.get(), &viewRange, &viewRangeLabel, &sceneViewport })
         c->setVisible (s0);
+    elevation->setVisible (s0 && scene->view == SceneView::View::Top);
+    for (auto* b : viewButtons) b->setVisible (s0);
     clearPath.setVisible (s0 && drawnPathInUse());
     swarmScene->setVisible (s1);
     swarmViewport.setVisible (s1);
@@ -1839,6 +2961,16 @@ void Content::openHelp()
 void Content::openDisplay()
 {
     auto o = std::make_unique<DisplayPanel> (ctx);
+    o->onClose = [this] { closePanels(); };
+    overlay = std::move (o);
+    addAndMakeVisible (*overlay);
+    overlay->setBounds (getLocalBounds());
+    overlay->grabKeyboardFocus();
+}
+
+void Content::openSpeakerEditor()
+{
+    auto o = std::make_unique<SpeakerEditor> (ctx);
     o->onClose = [this] { closePanels(); };
     overlay = std::move (o);
     addAndMakeVisible (*overlay);
@@ -1922,6 +3054,21 @@ void Content::timerCallback()
     abB.setToggleState (proc.abSlot() == 1, dontSendNotification);
 
     if (tab == 0) clearPath.setVisible (drawnPathInUse());
+    if (computeScenePanelKey() != scenePanelKey) rebuildSceneRight();
+    if (L != viewLayoutSeen)
+    {
+        // a new output: 3D when it can place sounds in height, top view otherwise (the
+        // first time, keep the view saved with the session)
+        const bool first = viewLayoutSeen == nullptr;
+        viewLayoutSeen = L;
+        if (L != nullptr && first && proc.apvts.state.hasProperty ("sceneView"))
+            setSceneView ((SceneView::View) jlimit (0, 3, (int) proc.apvts.state.getProperty ("sceneView")), false);
+        else if (L != nullptr)
+        {
+            const bool height = L->kind == Spatial::Kind::ambisonics || L->kind == Spatial::Kind::binaural || ! L->flat;
+            if (height != (scene->view != SceneView::View::Top)) setSceneView (height ? SceneView::View::ThreeD : SceneView::View::Top, false);
+        }
+    }
     if (computeSwarmPanelKey() != swarmPanelKey) rebuildSwarmRight();
 
     if (tab == 2 && L != nullptr)
@@ -1979,11 +3126,13 @@ void Content::resized()
     sceneRight->setSize (right.getWidth() - 10, sceneRight->totalHeight());
     auto left = m;
     auto tool = left.removeFromTop (44).reduced (12, 6);
-    viewRange.setBounds (tool.removeFromRight (90));
-    viewRangeLabel.setBounds (tool.removeFromRight (44));
-    clearPath.setBounds (tool.removeFromRight (140).reduced (4, 0));
+    viewRange.setBounds (tool.removeFromRight (80));
+    viewRangeLabel.setBounds (tool.removeFromRight (50));
+    for (int i = viewButtons.size(); --i >= 0;) viewButtons[i]->setBounds (tool.removeFromRight (i == 0 ? 54 : 50).reduced (2, 0));
+    tool.removeFromRight (6);
+    clearPath.setBounds (tool.removeFromRight (130).reduced (4, 0));
     formationSeg->setBounds (tool);
-    elevation->setBounds (left.removeFromBottom (90));
+    if (scene->view == SceneView::View::Top) elevation->setBounds (left.removeFromBottom (90));
     scene->setBounds (left);
 
     auto m2 = main;

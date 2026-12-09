@@ -36,8 +36,33 @@ int main (int argc, char** argv)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
         me->closePanels();
-        me->showTab (t);
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        me->showTab (mode == "speakers" ? 2 : (mode == "gesture" || mode == "top" || mode == "3d") ? 0 : t);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
+        if (mode == "speakers") me->getContent().openSpeakerEditor();
+        if (mode == "top") me->getContent().setTopView (true);
+        if (mode == "gesture")
+        {
+            // a recorded loop for source 1: a wobbly circle, slow then fast
+            migr::Gesture g;
+            for (int i = 0; i <= 200; ++i)
+            {
+                const float u = (float) i / 200.0f, a = 6.2832f * u;
+                const float r = 7.0f + 2.5f * std::sin (3 * a);
+                g.pts.push_back ({ r * std::sin (a), r * std::cos (a), 0.0f, 4.0f * std::pow (u, 1.3f) });
+            }
+            g.beats = 8.0f; g.songAligned = false;
+            p.setGesture (1, g);
+            {
+                juce::MemoryBlock mb; p.getStateInformation (mb);
+                MigrationsProcessor q; q.setStateInformation (mb.getData(), (int) mb.getSize());
+                const auto& r = q.gestureRef (1);
+                std::printf ("state round trip: %d points (expected %d), %.2f s, %.1f beats\n", (int) r.pts.size(), (int) g.pts.size(), r.durSec, r.beats);
+            }
+            set ("s1follow", 0); set ("s1path", (float) migr::PathGesture); set ("sync", 1);
+            me->getContent().setTopView (true);
+            me->getContent().selectSourcePublic (0);
+        }
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (600);
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
         auto f = dir.getChildFile (single ? "screenshot-" + mode + ".png" : juce::String (names[t]));
         f.deleteFile();

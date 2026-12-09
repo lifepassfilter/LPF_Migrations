@@ -173,9 +173,49 @@ public:
     void focusGained (FocusChangeType) override;
     float range = 20.0f;   // metres from the centre to the outer ring
     float effRange = 20.0f; // the range drawn (the swarm view zooms out to show a whole stadium)
+
+    enum class View { Top, ThreeD, Front, Side };
+    View view = View::Top;
+    float camYaw = -0.49f, camPitch = 0.49f;       // 3D camera (radians)
+
+    // gesture recording: armed with the Record button (or R), then hold the mouse and move
+    bool recordArmed = false;
+    std::function<void (int slot, const migr::Gesture&)> onGesture;
+    std::function<void()> onRecordStateChanged;
+    bool isCapturing() const { return capturing || waitingForPlay; }
+    static int gestureSlot (const Ctx&);
 private:
     Ctx& ctx;
     bool swarm;
+    // 3D / front / side
+    bool orbiting = false;
+    juce::Point<float> orbitStart;
+    float yaw0 = 0, pitch0 = 0, dragZ0 = 0, dragDepth0 = 0, dragX0 = 0, dragY0 = 0, dragParam0 = 0;
+    void viewAngles (float& yaw, float& pitch) const;
+    float viewScale() const;
+    juce::Point<float> viewCentre() const;
+    juce::Point<float> proj (float x, float y, float z) const;
+    bool screenToPlane (juce::Point<float>, float z0, float& x, float& y) const;
+    void screenToVertical (juce::Point<float>, float depth, float& x, float& y, float& z) const;
+    void setWorld (float x, float y, float z);
+    void mouseDown3 (const juce::MouseEvent&);
+    void mouseDrag3 (const juce::MouseEvent&);
+    void paint3 (juce::Graphics&);
+    void drawGesture (juce::Graphics&, int slot, juce::Colour);
+    void drawRecordBanner (juce::Graphics&);
+    // capture
+    bool capturing = false, waitingForPlay = false;
+    std::vector<migr::GesturePoint> cap;
+    double capT0 = 0, capPpq0 = 0, capSec0 = 0, capBpm = 120;
+    bool capSong = false;
+    int capSlot = 0;
+    float capZ = 0;
+    juce::Point<float> capMouse;
+    void captureStart();
+    void captureAdd();
+    void captureFinish (bool keep);
+    bool mouseToWorld (juce::Point<float>, float z, float& x, float& y) const;
+    float targetZ() const;
     int dragPoint = -1, dragSource = -1;
     bool dragging = false, heightDrag = false;
     float dragStartEl = 0.0f, dragStartAngle = 0.0f, dragStartOffset = 0.0f;
@@ -286,6 +326,44 @@ protected:
     juce::String title;
 };
 
+// Your own speakers: an editable table, ring / dome helpers, a 3D preview you can drag in,
+// a check of the layout, and (hidden by default) manual delay and gain per speaker.
+class SpeakerEditor : public Overlay, private juce::TableListBoxModel
+{
+public:
+    explicit SpeakerEditor (Ctx&);
+    void resized() override;
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+private:
+    std::vector<Spatial::Speaker> sp;
+    juce::TableListBox table;
+    juce::TextButton add { "+ Add speaker" }, ring { "+ Ring..." }, dome { "+ Dome..." }, startFrom { "Start from..." },
+                     importB { "Import..." }, exportB { "Export..." }, apply { "Apply to output" }, revert { "Revert" };
+    juce::ToggleButton manual { "Manual delay and gain per speaker" };
+    juce::Label nameLabel, check;
+    juce::TextEditor name;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Rectangle<int> previewArea;
+    int dragSpeaker = -1;
+    float dragAz0 = 0, dragEl0 = 0;
+    bool previewShift = false;
+
+    void load();
+    void changed();
+    void addRing (int n, float el);
+    void setManual (bool);
+    int nextChannel() const;
+    juce::Point<float> previewPoint (const Spatial::Speaker&) const;
+    int getNumRows() override { return (int) sp.size(); }
+    void paintRowBackground (juce::Graphics&, int, int, int, bool) override;
+    void paintCell (juce::Graphics&, int, int, int, int, bool) override {}
+    juce::Component* refreshComponentForCell (int row, int col, bool, juce::Component*) override;
+    void updateColumns();
+};
+
 class DisplayPanel : public Overlay
 {
 public:
@@ -318,6 +396,10 @@ public:
     void showTab (int);
     void openHelp();
     void openDisplay();
+    void openSpeakerEditor();
+    void setTopView (bool top) { setSceneView (top ? SceneView::View::Top : SceneView::View::ThreeD, false); }
+    SceneView* sceneView() { return scene.get(); }
+    void selectSourcePublic (int i) { selectSource (i); }
     void closePanels();
     void hint (const juce::String&);
 private:
@@ -350,6 +432,14 @@ private:
     void selectSource (int);
     bool drawnPathInUse() const;
     juce::TextButton clearPath { "Clear drawn path" };
+    juce::OwnedArray<Hinted<juce::TextButton>> viewButtons;     // Top / 3D / Front / Side
+    void setSceneView (SceneView::View, bool byUser);
+    const Spatial::Layout* viewLayoutSeen = nullptr;
+    juce::TextButton recordBtn { "Record gesture" }, clearGesture { "Clear" };
+    juce::Label recordHint;
+    int64_t scenePanelKey = -1;
+    int64_t computeScenePanelKey() const;
+    void updateRecordButton();
     juce::ComboBox viewRange;
     juce::Label viewRangeLabel;
     std::unique_ptr<ToggleRow> syncT, reverseT, loopT;
@@ -373,7 +463,7 @@ private:
     std::unique_ptr<Stack> outLeft, outRight;
     std::unique_ptr<ChoiceRow> formatC;
     std::unique_ptr<ToggleRow> frontT, lfeT;
-    juce::TextButton loadLayout { "Load layout..." }, saveLayout { "Save layout..." };
+    juce::TextButton loadLayout { "Load layout..." }, saveLayout { "Save layout..." }, editSpeakers { "Edit speakers..." };
     juce::Label channelOrder, trackTip, status;
     std::unique_ptr<LayoutView> layoutView;
     std::unique_ptr<SpeakerTable> speakerTable;
@@ -401,6 +491,7 @@ public:
     void resized() override;
     void paint (juce::Graphics& g) override { g.fillAll (lnf.theme().bg); }
     void showTab (int i) { content.showTab (i); }
+    Content& getContent() { return content; }
     void closePanels() { content.closePanels(); }
 private:
     juce::SharedResourcePointer<Settings> settings;

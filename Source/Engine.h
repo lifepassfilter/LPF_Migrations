@@ -38,8 +38,13 @@ constexpr float kSoundSpeed    = 343.0f;
 constexpr float kHistorySec    = 4.0f;
 constexpr float kMinDist       = 0.3f;
 
-enum PathMode { PathFree, PathOrbit, PathPassBy, PathFigure8, PathRandomWalk, PathDrawn, numPathModes };
-inline juce::StringArray pathModeNames()    { return { "Free", "Orbit", "Pass-by", "Figure 8", "Random walk", "Drawn" }; }
+enum PathMode { PathFree, PathOrbit, PathPassBy, PathFigure8, PathRandomWalk, PathDrawn, PathGesture, numPathModes };
+inline juce::StringArray pathModeNames()    { return { "Free", "Orbit", "Pass-by", "Figure 8", "Random walk", "Drawn", "Gesture" }; }
+inline juce::StringArray turnBarsNames()    { return { "Off", "1 bar", "2 bars", "4 bars", "8 bars", "16 bars", "32 bars" }; }
+inline float turnBars (int i)               { static const float b[] = { 0, 1, 2, 4, 8, 16, 32 }; return b[juce::jlimit (0, 6, i)]; }
+inline juce::StringArray gestStartNames()   { return { "On click", "On host play" }; }
+inline juce::StringArray gestRateNames()    { return { "x 1/4", "x 1/2", "x 1", "x 2", "x 4" }; }
+inline float gestRate (int i)               { static const float r[] = { 0.25f, 0.5f, 1, 2, 4 }; return r[juce::jlimit (0, 4, i)]; }
 inline juce::StringArray syncNames()        { return { "1/2 bar", "1 bar", "2 bars", "4 bars", "8 bars", "16 bars" }; }
 inline float syncBars (int i)               { static const float b[] = { 0.5f, 1, 2, 4, 8, 16 }; return b[juce::jlimit (0, 5, i)]; }
 enum SwarmSource { SrcLive, SrcGrains };
@@ -80,6 +85,18 @@ struct Transport
 
 struct PathPoint { float x = 0, y = 0, z = 0; };
 
+// A recorded gesture: points with their time, and where it was recorded in the song.
+constexpr int kMaxGesturePoints = 4096;
+constexpr int kGestureSlots     = 17;        // 0: the formation centre, 1..16: the sources
+struct GesturePoint { float x = 0, y = 0, z = 0, t = 0; };
+struct Gesture
+{
+    std::vector<GesturePoint> pts;
+    float durSec = 0.0f, beats = 0.0f;       // length in seconds and in beats (at the tempo it was recorded)
+    double startPpq = 0.0, startSec = 0.0;
+    bool songAligned = false;                // recorded while the host played: loops from where it started
+};
+
 // What a path needs to know: where it is anchored and how big it is.
 struct PathShape { float az = 0, el = 0, dist = 3, size = 20; int seed = 1; bool loop = true; };
 
@@ -108,6 +125,10 @@ struct Params
     float speed = 5, pathSize = 20, smoothingMs = 60;
     bool  reverse = false, sync = false;
     int   syncIndex = 1;
+    int   formTurnBars = 0;                  // with sync: one formation turn every N bars (0: no turn)
+    bool  gestLoop = true, gestPingPong = false, gestSnap = true;
+    float gestSmooth = 0.3f;
+    int   gestRateIndex = 2;
     bool  loopDrawn = true;
     // distance & Doppler
     bool  doppler = true, airAbs = true;
@@ -173,6 +194,27 @@ public:
         ++pathInVersion;
     }
 
+    // Gestures (message thread)
+    void setGesture (int slot, const Gesture& g)
+    {
+        if (slot < 0 || slot >= kGestureSlots) return;
+        const juce::SpinLock::ScopedLockType sl (gestLock);
+        auto& d = gestIn[(size_t) slot];
+        d.n = juce::jmin ((int) g.pts.size(), kMaxGesturePoints);
+        for (int i = 0; i < d.n; ++i) d.p[(size_t) i] = g.pts[(size_t) i];
+        d.dur = g.durSec; d.beats = g.beats; d.startPpq = g.startPpq; d.startSec = g.startSec; d.song = g.songAligned;
+        ++gestInVersion[(size_t) slot];
+    }
+    // While recording: the target follows the mouse
+    void setLive (int slot, bool on, float x = 0, float y = 0, float z = 0)
+    {
+        if (slot < 0 || slot >= kGestureSlots) return;
+        liveX[(size_t) slot].store (x); liveY[(size_t) slot].store (y); liveZ[(size_t) slot].store (z);
+        liveOn[(size_t) slot].store (on);
+    }
+    // A short test noise on one output channel (-18 dBFS, 0.6 s)
+    void ping (int channel) { pingRequest.store (channel); }
+
     void panic() { panicRequest.store (true); }
 
     void prepare (double sampleRate, int /*maxBlock*/)
@@ -211,6 +253,7 @@ public:
             else switching = true;
         }
         if (panicRequest.exchange (false)) panicking = true;
+        if (const int pc = pingRequest.exchange (-1); pc >= 0) { pingChannel = pc; pingLen = pingLeft = (int) (0.6 * sr); }
 
         const int outCh = layout != nullptr ? layout->outChannels : 0;
         viewOutChannels.store (outCh);
@@ -390,7 +433,9 @@ public:
     std::atomic<bool>  viewMismatch { false };
     std::atomic<int>   nanEvents { 0 };
     std::atomic<float> viewLimiterDb { 0 };
-    std::atomic<double> viewTime { 0.0 };
+    std::atomic<double> viewTime { 0.0 }, viewPpq { 0.0 }, viewBpm { 120.0 };
+    std::atomic<bool> viewPlaying { false }, viewHasPpq { false };
+    std::atomic<int> viewBeatsPerBarX4 { 16 };
 
 private:
     static constexpr int kArc = 256;
@@ -541,8 +586,9 @@ private:
     //==========================================================================
     // Paths
     void advancePath (PathState& ps, const PathShape& S, int mode, float speed, const Transport& tr,
-                      double offsetSec, float dt, int salt, float out[3])
+                      double offsetSec, float dt, int salt, float out[3], int gslot)
     {
+        if (mode == PathGesture) { advanceGesture (ps, S, tr, offsetSec, dt, gslot, out); return; }
         const float key[] = { (float) mode, S.az, S.el, S.dist, S.size, (float) S.seed, (float) pathVersion, S.loop ? 1.0f : 0.0f };
         bool same = true;
         for (int i = 0; i < 8; ++i) if (key[i] != ps.key[(size_t) i]) same = false;
@@ -567,6 +613,13 @@ private:
             const double beats = syncBars (P.syncIndex) * 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
             s = std::fmod ((tr.ppq + offsetSec * tr.bpm / 60.0) / beats + 0.137 * salt, 1.0);
         }
+        else if (P.sync)
+        {
+            // stopped: keep turning at the tempo, one cycle per N bars
+            const double bpm = tr.bpm > 1.0 ? tr.bpm : 120.0;
+            const double cycle = syncBars (P.syncIndex) * 4.0 * tr.numerator / juce::jmax (1, tr.denominator) * 60.0 / bpm;
+            s = std::fmod (ps.u + dt / cycle, 1.0);
+        }
         else if (tr.playing && tr.hasTime)
             s = std::fmod ((tr.timeSec + offsetSec) * speed / ps.length + 0.137 * salt, 1.0);
         else
@@ -580,6 +633,74 @@ private:
         const float seg = ps.arc[(size_t) hi] - ps.arc[(size_t) lo];
         const float f = seg > 1e-6f ? (target - ps.arc[(size_t) lo]) / seg : 0.0f;
         pathPosition (S, path.data(), pathCount, mode, ((double) lo + f) / kArc, out);
+    }
+
+    // A recorded gesture, played with its own timing. While the host plays it is tied to the song
+    // position where it was recorded; Snap stretches it to whole bars; Rate plays it faster or slower.
+    void advanceGesture (PathState& ps, const PathShape& S, const Transport& tr, double offsetSec, float dt, int slot, float out[3])
+    {
+        const auto& G = gest[(size_t) juce::jlimit (0, kGestureSlots - 1, slot)];
+        if (G.n < 2 || G.dur <= 0.01f)
+        {
+            Spatial::toXYZ (S.az, S.el, S.dist, out[0], out[1], out[2]);
+            return;
+        }
+        const double bpm = tr.bpm > 1.0 ? tr.bpm : 120.0;
+        const double bpb = 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
+        const double rate = gestRate (P.gestRateIndex);
+        double beats = G.beats > 0.0f ? (double) G.beats : (double) G.dur * bpm / 60.0;
+        if (P.gestSnap) beats = juce::jmax (1.0, std::round (beats / bpb)) * bpb;
+        const double cycleSec = P.gestSnap ? beats * 60.0 / bpm : (double) G.dur;
+        double s;
+        if (tr.playing && tr.hasPpq && G.song)
+            s = (tr.ppq + offsetSec * bpm / 60.0 - G.startPpq) * rate / beats;
+        else if (tr.playing && tr.hasTime && G.song)
+            s = (tr.timeSec + offsetSec - G.startSec) * rate / cycleSec;
+        else
+            s = ps.u + dt * rate / cycleSec;
+        ps.u = s;
+        if (! P.gestLoop) s = juce::jlimit (0.0, P.gestPingPong ? 2.0 : 1.0, s);
+        if (P.gestPingPong)
+        {
+            s = std::fmod (s, 2.0); if (s < 0.0) s += 2.0;
+            if (s > 1.0) s = 2.0 - s;
+        }
+        else if (P.gestLoop) { s = std::fmod (s, 1.0); if (s < 0.0) s += 1.0; }
+        if (P.reverse) s = 1.0 - s;
+        // smoothing: average over a short window of the gesture's own time
+        const float tc = (float) s * G.dur, w = P.gestSmooth * 0.06f * G.dur;
+        float acc[3] {};
+        const int taps = w > 0.001f ? 5 : 1;
+        for (int k = 0; k < taps; ++k)
+        {
+            float t = taps == 1 ? tc : tc + w * ((float) k / (float) (taps - 1) * 2.0f - 1.0f);
+            if (P.gestLoop && ! P.gestPingPong) { t = std::fmod (t, G.dur); if (t < 0.0f) t += G.dur; }
+            else t = juce::jlimit (0.0f, G.dur, t);
+            float q[3];
+            gesturePointAt (G, t, q);
+            for (int c = 0; c < 3; ++c) acc[c] += q[c];
+        }
+        for (int c = 0; c < 3; ++c) out[c] = acc[c] / (float) taps;
+    }
+
+    struct GestureData
+    {
+        std::array<GesturePoint, kMaxGesturePoints> p {};
+        int n = 0;
+        float dur = 0, beats = 0;
+        double startPpq = 0, startSec = 0;
+        bool song = false;
+    };
+
+    static void gesturePointAt (const GestureData& G, float t, float out[3])
+    {
+        int lo = 0, hi = G.n - 1;
+        if (t <= G.p[0].t) { out[0] = G.p[0].x; out[1] = G.p[0].y; out[2] = G.p[0].z; return; }
+        if (t >= G.p[(size_t) hi].t) { const auto& q = G.p[(size_t) hi]; out[0] = q.x; out[1] = q.y; out[2] = q.z; return; }
+        while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (G.p[(size_t) mid].t <= t) lo = mid; else hi = mid; }
+        const auto& a = G.p[(size_t) lo]; const auto& b = G.p[(size_t) hi];
+        const float f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0.0f;
+        out[0] = a.x + (b.x - a.x) * f; out[1] = a.y + (b.y - a.y) * f; out[2] = a.z + (b.z - a.z) * f;
     }
 
     //==========================================================================
@@ -596,6 +717,30 @@ private:
         else clockSec = freeTime + dt;
         freeTime = clockSec;
         viewTime.store (clockSec);
+        viewPlaying.store (tr.playing); viewHasPpq.store (tr.hasPpq);
+        viewPpq.store (tr.ppq + offsetSec * tr.bpm / 60.0); viewBpm.store (tr.bpm > 1.0 ? tr.bpm : 120.0);
+        viewBeatsPerBarX4.store (4 * tr.numerator * 4 / juce::jmax (1, tr.denominator));
+        {
+            const juce::SpinLock::ScopedTryLockType sl (gestLock);
+            if (sl.isLocked())
+                for (int k = 0; k < kGestureSlots; ++k)
+                    if (gestInVersion[(size_t) k] != gestVersion[(size_t) k])
+                    {
+                        gest[(size_t) k] = gestIn[(size_t) k];
+                        gestVersion[(size_t) k] = gestInVersion[(size_t) k];
+                    }
+        }
+        // formation turn in bars: the rotation follows the song position
+        if (P.sync && P.formTurnBars > 0)
+        {
+            const double bpm = tr.bpm > 1.0 ? tr.bpm : 120.0;
+            const double bpb = 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
+            const double turnSec = turnBars (P.formTurnBars) * bpb * 60.0 / bpm;
+            P.formRotate = (float) ((P.reverse ? -1.0 : 1.0) / turnSec);
+            formClock = (tr.playing && tr.hasPpq) ? (tr.ppq + offsetSec * bpm / 60.0) * 60.0 / bpm : clockSec;
+        }
+        else if (P.sync) { P.formRotate = 0.0f; formClock = clockSec; }
+        else formClock = clockSec;
 
         const float smoothA = 1.0f - std::exp (-dt / juce::jmax (0.001f, P.smoothingMs * 0.001f));
 
@@ -614,8 +759,9 @@ private:
             else
             {
                 const PathShape S { P.az, P.el, P.dist, P.pathSize, P.seed, P.loopDrawn };
-                advancePath (group, S, P.pathMode, P.speed, tr, offsetSec, dt, 0, centre);
+                advancePath (group, S, P.pathMode, P.speed, tr, offsetSec, dt, 0, centre, 0);
             }
+            if (liveOn[0].load()) { centre[0] = liveX[0].load(); centre[1] = liveY[0].load(); centre[2] = liveZ[0].load(); }
             groupInit = true;
         }
         viewX.store (centre[0]); viewY.store (centre[1]); viewZ.store (centre[2]);
@@ -651,7 +797,7 @@ private:
             if (slotOf[i] >= 0)
             {
                 float off[3];
-                formationOffset (P, slotOf[i], slots, clockSec, off);
+                formationOffset (P, slotOf[i], slots, formClock, off);
                 if (sp.offset != 0.0f)
                 {
                     // the source's own offset turns its slot around the centre (clockwise)
@@ -673,8 +819,13 @@ private:
             else
             {
                 const PathShape S { sp.az, sp.el, sp.dist, P.pathSize, P.seed + i * 17, P.loopDrawn };
-                advancePath (s.path, S, sp.pathMode, sp.speed, tr, offsetSec, dt, i, target);
+                advancePath (s.path, S, sp.pathMode, sp.speed, tr, offsetSec, dt, i, target, i + 1);
                 if (s.init) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 5.0f);
+            }
+            if (liveOn[(size_t) i + 1].load())
+            {
+                const float lt[3] = { liveX[(size_t) i + 1].load(), liveY[(size_t) i + 1].load(), liveZ[(size_t) i + 1].load() };
+                for (int k = 0; k < 3; ++k) target[k] = s.init ? s.pos[k] + (lt[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 5.0f) : lt[k];
             }
             {
                 float az, el, d;
@@ -1772,11 +1923,20 @@ private:
                         if (av > knee) v = std::copysign (knee + (ceiling - knee) * std::tanh ((av - knee) / (ceiling - knee)), v);
                     }
                     v = juce::jlimit (-ceiling, ceiling, v);
+                    if (c == pingChannel && pingLeft > 0)
+                    {
+                        // test noise: -18 dBFS with 20 ms fades
+                        const int pos = pingLen - pingLeft;
+                        const float fade = juce::jmin (1.0f, juce::jmin ((float) pos, (float) pingLeft) / (0.02f * (float) sr));
+                        pingRng = pingRng * 1664525u + 1013904223u;
+                        v += 0.126f * fade * ((float) (pingRng >> 8) / 8388608.0f - 1.0f);
+                    }
                     meterPeak[(size_t) c] = juce::jmax (meterPeak[(size_t) c], std::abs (v));
                 }
                 io.setSample (c, start + i, v);
             }
             limW = rd;
+            if (pingLeft > 0) --pingLeft;
         }
         viewLimiterDb.store (juce::Decibels::gainToDecibels (minGain, -60.0f));
         if (bad)
@@ -1915,6 +2075,15 @@ private:
 
     // swarm
     std::array<Agent, kMaxAgents> agent;
+    juce::SpinLock gestLock;
+    std::array<GestureData, kGestureSlots> gestIn {}, gest {};
+    std::array<int, kGestureSlots> gestInVersion {}, gestVersion {};
+    std::array<std::atomic<bool>, kGestureSlots> liveOn {};
+    std::array<std::atomic<float>, kGestureSlots> liveX {}, liveY {}, liveZ {};
+    double formClock = 0.0;
+    std::atomic<int> pingRequest { -1 };
+    int pingChannel = -1, pingLeft = 0, pingLen = 0;
+    uint32_t pingRng = 12345;
     std::array<Group, kMaxSources> grp {};
     int grpCount = 1, assignN = 1;
     std::array<uint8_t, kMaxAgents> agentGrp {};

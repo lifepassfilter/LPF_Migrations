@@ -51,13 +51,16 @@ struct Run { juce::AudioBuffer<float> out; double seconds = 0.0; };
 static Run render (const migr::Params& p, const Spatial::Layout* layout, const juce::AudioBuffer<float>& src,
                    double sr, int channels, int block = 256, bool playing = true,
                    const std::vector<migr::PathPoint>* path = nullptr,
-                   std::function<void (const migr::Engine&, double)> probe = {})
+                   std::function<void (const migr::Engine&, double)> probe = {},
+                   std::function<void (migr::Engine&)> setup = {})
 {
     juce::ScopedNoDenormals noDenormals;   // as in the plugin
-    migr::Engine e;
+    auto ep = std::make_unique<migr::Engine>();
+    auto& e = *ep;
     e.setLayout (layout);
     if (path != nullptr) e.setPath (*path);
     e.prepare (sr, block);
+    if (setup) setup (e);
     const int total = src.getNumSamples();
     Run r;
     r.out.setSize (channels, total);
@@ -474,6 +477,108 @@ int main (int argc, char** argv)
                "Mass from a mostly silent source: " + juce::String (holePct, 1) + " % of 10 ms windows in a hole, envelope roughness "
                + juce::String (rough, 2) + " dB per 10 ms");
         write (rm.out, sr, "migrations_mass_sparse_binaural.wav");
+    }
+
+    // 11. Gestures, tempo, manual speaker alignment, test noise
+    {
+        auto L = Spatial::build (1, false);
+        auto src = chirps (sr, 6.0);
+        auto oneSource = [] (migr::Params& p)
+        {
+            p.src[0].input = 1; p.src[0].follow = false; p.src[0].pathMode = migr::PathGesture;
+            for (int i = 1; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+            p.smoothingMs = 5.0f; p.gestSmooth = 0.0f;
+        };
+        // a straight line from 5 m left to 5 m right in front, recorded in 2 s (slow first, fast after)
+        migr::Gesture g;
+        for (int i = 0; i <= 100; ++i)
+        {
+            const float u = (float) i / 100.0f;
+            g.pts.push_back ({ -5.0f + 10.0f * u, 6.0f, 0.0f, 2.0f * std::sqrt (u) });
+        }
+        g.durSec = 2.0f; g.beats = 4.0f; g.startPpq = 0.0; g.songAligned = true;
+        auto withGesture = [&g] (migr::Engine& e) { e.setGesture (1, g); };
+
+        // tied to the song: at 120 BPM, 4 beats = 1 bar = 2 s; half way in time = a quarter of the way in space
+        {
+            migr::Params p; oneSource (p);
+            float xAtHalf = 99.0f, xAtEnd = 99.0f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (std::abs (t - 3.0) < 0.003) xAtHalf = e.viewSrc[0][0].load();      // 1.5 cycles: middle of the 2nd loop
+                if (std::abs (t - 3.98) < 0.003) xAtEnd = e.viewSrc[0][0].load();
+            }, withGesture);
+            check (std::abs (xAtHalf - (-2.5f)) < 0.6f && xAtEnd > 4.0f,
+                   "Gesture keeps its timing, tied to the bars: half way in time at x = " + juce::String (xAtHalf, 2)
+                   + " m (expected -2.5), end at " + juce::String (xAtEnd, 2) + " m");
+        }
+        // snap: 5 beats long becomes 1 bar (4 beats); rate x2 plays it in half the time
+        {
+            migr::Params p; oneSource (p); p.gestRateIndex = 3;
+            auto g2 = g; g2.beats = 5.0f;
+            float x = 99.0f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (std::abs (t - 2.5) < 0.003) x = e.viewSrc[0][0].load();     // rate 2: cycles of 1 s; 2.5 s = middle
+            }, [&g2] (migr::Engine& e) { e.setGesture (1, g2); });
+            check (std::abs (x - (-2.5f)) < 0.6f, "Gesture snapped to 1 bar and played x2: half way at x = " + juce::String (x, 2) + " m");
+        }
+        // ping-pong goes back
+        {
+            migr::Params p; oneSource (p); p.gestPingPong = true;
+            float x = 99.0f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (std::abs (t - 3.0) < 0.003) x = e.viewSrc[0][0].load();     // second pass, backwards, half way
+            }, withGesture);
+            check (std::abs (x - (-2.5f)) < 0.6f, "Gesture ping-pong comes back along the same way (x = " + juce::String (x, 2) + " m)");
+        }
+        // formation turn in bars: 1 turn per bar at 120 BPM = 1 turn every 2 s
+        {
+            migr::Params p;
+            p.src[0].input = 1;
+            for (int i = 1; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+            p.formation = migr::FormCircle; p.formAroundYou = true; p.formRadius = 8.0f;
+            p.sync = true; p.formTurnBars = 1; p.smoothingMs = 5.0f;
+            float a0 = 0, a1 = 0;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                auto ang = [&e] { return std::atan2 (e.viewSrc[0][0].load(), e.viewSrc[0][1].load()) * 57.2958f; };
+                if (std::abs (t - 2.0) < 0.003) a0 = ang();
+                if (std::abs (t - 2.5) < 0.003) a1 = ang();
+            });
+            float d = a1 - a0; d -= 360.0f * std::round (d / 360.0f);
+            check (std::abs (std::abs (d) - 90.0f) < 8.0f, "Formation turns 1 time per bar: a quarter of a bar = " + juce::String (d, 1) + " degrees");
+        }
+        // manual delay and gain
+        {
+            std::vector<Spatial::Speaker> sp;
+            for (int i = 0; i < 4; ++i) { Spatial::Speaker s; s.az = -135.0f + 90.0f * i; s.channel = i; s.distance = 1.0f + i; sp.push_back (s); }
+            std::string err;
+            auto Lauto = Spatial::buildCustom (sp, "auto", err);
+            sp[1].delayMs = 2.5f; sp[2].delayMs = 0.0f; sp[0].delayMs = 0.0f; sp[3].delayMs = 0.0f; sp[1].trimDb = -6.0f;
+            auto Lman = Spatial::buildCustom (sp, "manual", err);
+            check (Lauto && Lman && std::abs (Lauto->channelDelaySec[0] - 3.0f / 343.0f) < 1e-5f
+                   && std::abs (Lman->channelDelaySec[1] - 0.0025f) < 1e-6f && std::abs (Lman->channelGain[1] - 0.501f) < 0.01f
+                   && Lman->channelGain[3] == 1.0f,
+                   "Speaker alignment: automatic from distances, or manual delay and trim per speaker");
+            auto back = Spatial::layoutToJson (sp, "x");
+            std::vector<Spatial::Speaker> rd; std::string nm;
+            check (Spatial::parseLayoutJson (back, rd, nm, err) && rd.size() == 4 && std::abs (rd[1].delayMs - 2.5f) < 1e-4f && rd[0].delayMs == 0.0f,
+                   "Manual delays survive export and import");
+        }
+        // test noise on one output only
+        {
+            migr::Params p;
+            for (auto& s : p.src) s.input = 0;
+            auto L8 = Spatial::build (5, false);
+            juce::AudioBuffer<float> silence (1, (int) (1.0 * sr)); silence.clear();
+            auto r = render (p, L8.get(), silence, sr, 8, 256, true, nullptr, {}, [] (migr::Engine& e) { e.ping (3); });
+            const float on = juce::Decibels::gainToDecibels (rms (r.out, 3, 2400, (int) (0.4 * sr)), -120.0f);
+            float off = -120.0f;
+            for (int c = 0; c < 8; ++c) if (c != 3) off = juce::jmax (off, juce::Decibels::gainToDecibels (rms (r.out, c, 0, (int) (0.9 * sr)), -120.0f));
+            check (on > -26.0f && on < -18.0f && off < -90.0f, "Ping: test noise on output 4 at " + juce::String (on, 1) + " dB RMS, others silent");
+        }
     }
 
     // 10. The swarm follows its sources: mixed (one flock) and per source (one flock each)

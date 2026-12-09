@@ -11,7 +11,7 @@ In your host it appears as **Migrations (Life Pass Filter)**.
 
 ![Scene](screenshot-scene.png)
 
-Version 0.3: **up to 16 inputs as 16 sources**, moving together in a formation or each on its own path; a swarm that **follows its sources**, mixed or **one swarm per source**; and a **stadium crowd** mode. See *Not built yet* at the end.
+Version 0.4: **up to 16 inputs as 16 sources**, a swarm that **follows its sources** (mixed or one per source), a **stadium crowd**, **recorded mouse gestures** and **speeds in bars**, a **3D view**, and **your own speakers** edited in the plugin. See *Not built yet* at the end.
 
 ## Download
 
@@ -57,15 +57,31 @@ The *Output & Safety* view tells you how many channels the format needs and warn
   (dimmed when silent or off, M = muted, S = solo). `[` and `]` step through them.
 - **Formation** (default: *Circle* around you): the playing sources share a *Circle*, a *Line*, a *Grid* or a *Random swarm*
   with a *Radius*, *Rotation* (turns per second, either way), *Spread*, *Height* and *Wobble*. Its centre is *Around you*, or
-  *On the path*: placed anywhere, or moving on *Orbit*, *Pass-by*, *Figure 8*, *Random walk* or *Drawn*, at a speed in m/s
-  (or synced to the song). *Off* lets every source go its own way.
+  *On the path*: placed anywhere, or moving on *Orbit*, *Pass-by*, *Figure 8*, *Random walk*, *Drawn* or *Gesture*, at a speed in m/s
+  (or in bars, see *Timing*). *Off* lets every source go its own way.
+- **Gesture** (path mode): record a movement with the mouse and the source replays it with your timing. Press *Record gesture*
+  (or **R** in the scene), then hold the mouse button and move; release to stop. *Starts*: *On host play* (default: the
+  recording waits for the host to play and the gesture is tied to the song position, so it comes back at the same bar) or
+  *On click*. *Snap to bars* stretches it to whole bars so it loops on the bar line; *Loop*, *Ping-pong*, *Smooth* (removes
+  the small shakes) and *Playback rate* (x 1/4 to x 4). The trace shows a dot on every beat: they bunch up where you moved
+  slowly. Each source (and the formation centre) keeps its own gesture, saved with the session.
+- **Timing**: *Speed in bars* sets path speeds from the host tempo instead of metres per second: one trip along a path
+  takes *Sync cycle* bars, and the formation makes one turn every *Formation turn* bars (*Reverse*: the other way). When the
+  host is stopped, everything keeps moving at the tempo.
 - **Each source**: input, level, width, mute / solo, its *Offset* (its place in the formation, also by dragging it), and
   *Follows formation*. Untick it and the source has its own position and path (free, orbit, pass-by, figure 8, random walk, drawn)
   with its own speed: one source can fly past while the others turn around you.
-- **Top view**: you are in the middle, front is up. Click a source to select it; drag it (its place in the formation, or its own
-  position); Alt-drag (or right-drag) for height; mouse wheel for distance. Arrow keys and Page Up / Page Down also work.
-  The squares are the speakers of the current output format (filled ones are below ear level).
-- **Side view** (below): the height of the selection.
+- **Views**: *Top*, *3D*, *Front* and *Side*. The scene opens in 3D by itself when the output can place sounds in height
+  (Ambisonics, binaural, 5.1.4 / 7.1.4 / 9.1.6, domes, your own layouts with height), in Top otherwise; you can switch at any
+  time, and the choice is saved with the session.
+  - **Top**: you are in the middle, front is up. Click a source to select it; drag it (its place in the formation, or its own
+    position); Alt-drag (or right-drag) for height; mouse wheel for distance. Arrow keys and Page Up / Page Down also work.
+    The squares are the speakers of the current output format (filled ones are below ear level). The strip below shows the
+    height of the selection.
+  - **3D**: the speakers (violet above ear level), a dome when the output has height, and every source with a stem down to
+    its shadow on the floor; the selected one also shows its elevation as an arc. Drag moves a source on the floor at its
+    height, Shift-drag raises or lowers it, right-drag turns the view, double-click on empty space resets it.
+  - **Front / Side**: elevations seen from behind the listener or from the right: drag moves sideways (or forwards) and up / down.
 - **Sound**: every source is read from a delay line whose length follows its distance (343 m/s), so moving sources change pitch
   exactly as they would in air; *Doppler amount* scales this. *Air* darkens far sounds, *Distance law* sets how fast the level falls
   (1 = natural), *Occlusion* muffles, *Focus* blurs the direction, *Near-field* adds low end closer than 1 m. A jump (transport move,
@@ -120,7 +136,7 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 | Surround and Atmos beds | 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 (SMPTE / Dolby channel order; optional LFE feed) | 6 – 16 |
 | Domes and spheres | Dome 16 / 8 / 4, Dome 32 / 20 / 12, Sphere 64 | 28, 64, 64 |
 | Ambisonics | 1st to 7th order, AmbiX (ACN order, SN3D normalisation) | 4 – 64 |
-| Your own speakers | Load a JSON layout (see below), up to 64 channels, with delay and level alignment | up to 64 |
+| Your own speakers | Edit them in the plugin, or load a JSON layout (see below), up to 64 channels, with delay and level alignment | up to 64 |
 
 Speaker layouts use VBAP (amplitude panning over speaker triangles). Domes get a hidden speaker below
 (and above when there is none), shared out to their neighbours, so every direction works.
@@ -136,6 +152,16 @@ than an Ambisonics format, you still get a valid lower order.
   `Channel` numbers are read).
 
 Speakers at different distances are time- and level-aligned to the farthest one. *Save layout…* writes the current layout.
+
+![Your speakers](screenshot-speakers.png)
+
+**Edit speakers…** opens your speakers in a table: output, name, azimuth, elevation, distance, LFE, a *Ping* (a short test noise
+on that output, -18 dBFS) and remove. *+ Add speaker*, *+ Ring…* (4 to 24 at ear level, or a ring at +45 degrees), *+ Dome…*
+(8 + 4, 12 + 6 + 1, 16 + 8 + 1, 8 + 8 + 4 + 1) and *Start from…* (the current output or any built-in speaker format) build it
+quickly; *Import… / Export…* use the same JSON. The 3D preview shows the speakers and you can drag them (left / right turns,
+up / down raises). A check tells you whether the layout works, whether it has height and how it is aligned.
+*Apply to output* makes it the output (saved with the session). Delays and gains are set from the distances by default;
+tick *Manual delay and gain per speaker* (hidden columns otherwise) to type them yourself (`delay_ms` and `trim` in the JSON).
 
 **Safety** (same approach as Facet, Sediments and Conversations):
 
@@ -211,7 +237,6 @@ The CPU guard thins the swarm automatically when needed.
 - HRTF from SOFA files for the binaural output (v0.1 uses a head model), and a binaural monitor for every format.
 - MIDI learn, preset browser, linked editing of several selected sources.
 - A swarm from a folder of samples; agents with exact (non-bed) panning in Ambisonics.
-- Editing speaker positions directly in the table.
 
 ## License
 

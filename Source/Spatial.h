@@ -30,6 +30,7 @@ namespace Spatial
         int   channel = 0;            // output channel (0-based)
         float distance = 1.0f;        // metres (custom layouts: delay / gain compensation)
         float trimDb = 0.0f;
+        float delayMs = -1.0f;        // custom layouts, manual compensation: this delay (< 0: automatic from distances)
         std::string name;
     };
 

@@ -99,6 +99,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APB (pid ("sync"), "Sync to Host", false));
     add (new APC (pid ("syncDiv"), "Cycle Length", syncNames(), 1));
     add (new APB (pid ("loopDrawn"), "Drawn Path Loops", true));
+    add (new APC (pid ("formTurnBars"), "Formation Turn (bars)", turnBarsNames(), 4));
+    add (new APC (pid ("gestStart"), "Gesture Starts", gestStartNames(), 1));
+    add (new APB (pid ("gestLoop"), "Gesture Loops", true));
+    add (new APB (pid ("gestPingPong"), "Gesture Ping-Pong", false));
+    add (new APB (pid ("gestSnap"), "Gesture Snap to Bars", true));
+    add (new APF (pid ("gestSmooth"), "Gesture Smoothing", NR (0.0f, 1.0f, 0.001f), 0.3f, percent()));
+    add (new APC (pid ("gestRate"), "Gesture Rate", gestRateNames(), 2));
 
     // distance & Doppler
     add (new APB (pid ("doppler"), "Doppler", true));
@@ -254,6 +261,8 @@ void MigrationsProcessor::readParams (Params& p) const
     p.nearField = f ("nearField"); p.leadOn = b ("leadOn"); p.leadDb = f ("leadDb");
     p.pathMode = i ("pathMode"); p.speed = f ("speed"); p.pathSize = f ("pathSize"); p.smoothingMs = f ("smoothing");
     p.reverse = b ("reverse"); p.sync = b ("sync"); p.syncIndex = i ("syncDiv"); p.loopDrawn = b ("loopDrawn");
+    p.formTurnBars = i ("formTurnBars"); p.gestLoop = b ("gestLoop"); p.gestPingPong = b ("gestPingPong");
+    p.gestSnap = b ("gestSnap"); p.gestSmooth = f ("gestSmooth"); p.gestRateIndex = i ("gestRate");
     p.doppler = b ("doppler"); p.dopplerAmount = f ("dopplerAmount"); p.airAbs = b ("airAbs");
     p.distLaw = f ("distLaw"); p.occlusion = f ("occlusion");
     p.roomSize = f ("roomSize"); p.roomDecay = f ("roomDecay"); p.roomDamp = f ("roomDamp");
@@ -436,6 +445,42 @@ void MigrationsProcessor::setPath (const std::vector<PathPoint>& pts)
     engine.setPath (pathPoints);
 }
 
+void MigrationsProcessor::setGesture (int slot, const migr::Gesture& g)
+{
+    if (slot < 0 || slot >= migr::kGestureSlots) return;
+    auto c = g;
+    if ((int) c.pts.size() > migr::kMaxGesturePoints) c.pts.resize ((size_t) migr::kMaxGesturePoints);
+    float last = 0.0f;
+    for (auto& q : c.pts)
+    {
+        q.x = juce::jlimit (-200.0f, 200.0f, std::isfinite (q.x) ? q.x : 0.0f);
+        q.y = juce::jlimit (-200.0f, 200.0f, std::isfinite (q.y) ? q.y : 0.0f);
+        q.z = juce::jlimit (-100.0f, 100.0f, std::isfinite (q.z) ? q.z : 0.0f);
+        q.t = juce::jmax (last, std::isfinite (q.t) ? q.t : last);      // times never go back
+        last = q.t;
+    }
+    c.durSec = c.pts.empty() ? 0.0f : c.pts.back().t;
+    if (! std::isfinite (c.beats) || c.beats < 0.0f) c.beats = 0.0f;
+    gestures[(size_t) slot] = c;
+    engine.setGesture (slot, c);
+}
+
+bool MigrationsProcessor::setCustomLayout (const std::vector<Spatial::Speaker>& sp, const juce::String& name, juce::String& error)
+{
+    std::string err;
+    auto test = Spatial::buildCustom (sp, name.toStdString(), err);
+    if (test == nullptr) { error = err; return false; }
+    {
+        const juce::ScopedLock sl (layoutLock);
+        customSp = sp;
+        customLayoutName = name.isEmpty() ? juce::String ("My speakers") : name;
+        ++customVersion;
+    }
+    setParam ("output", (float) Spatial::outputCustom);
+    refreshLayout (true);
+    return true;
+}
+
 bool MigrationsProcessor::loadCustomLayout (const juce::File& f, juce::String& error)
 {
     if (! f.existsAsFile() || f.getSize() > 1000000) { error = "File missing or too big."; return false; }
@@ -480,6 +525,23 @@ void MigrationsProcessor::getStateInformation (juce::MemoryBlock& dest)
         path.appendChild (pt, nullptr);
     }
     state.appendChild (path, nullptr);
+    state.removeChild (state.getChildWithName ("GESTURES"), nullptr);
+    juce::ValueTree gs ("GESTURES");
+    for (int k = 0; k < migr::kGestureSlots; ++k)
+    {
+        const auto& g = gestures[(size_t) k];
+        if (g.pts.size() < 2) continue;
+        juce::ValueTree gt ("G");
+        gt.setProperty ("slot", k, nullptr); gt.setProperty ("beats", g.beats, nullptr);
+        gt.setProperty ("startPpq", g.startPpq, nullptr); gt.setProperty ("startSec", g.startSec, nullptr);
+        gt.setProperty ("song", g.songAligned, nullptr);
+        // compact: x y z t per point, as text
+        juce::String data;
+        for (auto& q : g.pts) data << juce::String (q.x, 3) << ' ' << juce::String (q.y, 3) << ' ' << juce::String (q.z, 3) << ' ' << juce::String (q.t, 4) << ' ';
+        gt.setProperty ("pts", data, nullptr);
+        gs.appendChild (gt, nullptr);
+    }
+    state.appendChild (gs, nullptr);
     const juce::ScopedLock sl (layoutLock);
     if (! customSp.empty())
     {
@@ -515,8 +577,27 @@ void MigrationsProcessor::setStateInformation (const void* data, int size)
             customSp = sp; customLayoutName = name; ++customVersion;
         }
     }
+    std::array<migr::Gesture, migr::kGestureSlots> gl;
+    auto gs = tree.getChildWithName ("GESTURES");
+    for (int i = 0; i < gs.getNumChildren(); ++i)
+    {
+        auto gt = gs.getChild (i);
+        const int k = (int) gt.getProperty ("slot", -1);
+        if (k < 0 || k >= migr::kGestureSlots) continue;
+        auto& g = gl[(size_t) k];
+        g.beats = (float) (double) gt.getProperty ("beats", 0.0);
+        g.startPpq = (double) gt.getProperty ("startPpq", 0.0);
+        g.startSec = (double) gt.getProperty ("startSec", 0.0);
+        g.songAligned = (bool) gt.getProperty ("song", false);
+        auto tok = juce::StringArray::fromTokens (gt.getProperty ("pts").toString(), " ", "");
+        tok.removeEmptyStrings();
+        for (int j = 0; j + 3 < tok.size() && (int) g.pts.size() < migr::kMaxGesturePoints; j += 4)
+            g.pts.push_back ({ tok[j].getFloatValue(), tok[j + 1].getFloatValue(), tok[j + 2].getFloatValue(), tok[j + 3].getFloatValue() });
+    }
+    tree.removeChild (tree.getChildWithName ("GESTURES"), nullptr);
     apvts.replaceState (tree);
     setPath (pts);
+    for (int k = 0; k < migr::kGestureSlots; ++k) setGesture (k, gl[(size_t) k]);
     refreshLayout (true);
 }
 

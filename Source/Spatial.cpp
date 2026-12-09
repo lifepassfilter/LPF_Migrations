@@ -575,6 +575,8 @@ namespace Spatial
             s.az = std::fmod (s.az + 540.0f, 360.0f) - 180.0f;
             s.distance = juce::jlimit (0.1f, 100.0f, s.distance);
             s.trimDb = juce::jlimit (-24.0f, 12.0f, s.trimDb);
+            if (! std::isfinite (s.delayMs)) s.delayMs = -1.0f;
+            if (s.delayMs >= 0.0f) s.delayMs = juce::jmin (300.0f, s.delayMs);
             if (s.imaginary) { imag.push_back (s); continue; }
             if (s.channel < 0 || s.channel >= maxChannels) { error = "Channel numbers must be between 1 and 64."; return {}; }
             if (! used.insert (s.channel).second) { error = "Two speakers use channel " + std::to_string (s.channel + 1) + "."; return {}; }
@@ -617,15 +619,27 @@ namespace Spatial
         shareVirtuals (*L);
         if (L->groups.empty()) { error = "Could not find speaker groups for this layout."; return {}; }
 
-        // delay / gain alignment to the farthest speaker
+        // delay / gain alignment: automatic (to the farthest speaker) or manual (the delay and trim
+        // given for each speaker, as soon as one speaker has a delay)
+        bool manual = false;
+        for (auto& s : real) if (s.delayMs >= 0.0f) manual = true;
         float far = 0.0f;
         for (auto& s : real) far = juce::jmax (far, s.distance);
         L->channelDelaySec.assign ((size_t) L->outChannels, 0.0f);
         L->channelGain.assign ((size_t) L->outChannels, 1.0f);
         for (auto& s : real)
         {
-            L->channelDelaySec[(size_t) s.channel] = (far - s.distance) / 343.0f;
-            L->channelGain[(size_t) s.channel] = s.distance / far * std::pow (10.0f, s.trimDb / 20.0f);
+            const float trim = std::pow (10.0f, s.trimDb / 20.0f);
+            if (manual)
+            {
+                L->channelDelaySec[(size_t) s.channel] = juce::jmax (0.0f, s.delayMs) * 0.001f;
+                L->channelGain[(size_t) s.channel] = trim;
+            }
+            else
+            {
+                L->channelDelaySec[(size_t) s.channel] = (far - s.distance) / 343.0f;
+                L->channelGain[(size_t) s.channel] = s.distance / far * trim;
+            }
         }
         return L;
     }
@@ -683,7 +697,8 @@ namespace Spatial
                 s.lfe = (bool) v.getProperty ("lfe", false);
                 s.imaginary = (bool) v.getProperty ("imaginary", false);
                 s.channel = (int) num (v, "channel", (float) (i + 1)) - 1;
-                s.name = v.getProperty ("name", "").toString().substring (0, 12).toStdString();
+                s.delayMs = num (v, "delay_ms", -1.0f);
+                s.name = v.getProperty ("name", "").toString().substring (0, 20).toStdString();
             }
             out.push_back (s);
         }
@@ -701,6 +716,7 @@ namespace Spatial
             o->setProperty ("distance", s.distance); o->setProperty ("trim", s.trimDb);
             if (s.lfe) o->setProperty ("lfe", true);
             if (s.imaginary) o->setProperty ("imaginary", true);
+            if (s.delayMs >= 0.0f) o->setProperty ("delay_ms", s.delayMs);
             if (! s.name.empty()) o->setProperty ("name", juce::String (s.name));
             arr.add (juce::var (o));
         }

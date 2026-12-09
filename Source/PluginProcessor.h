@@ -40,6 +40,10 @@ public:
     std::vector<migr::PathPoint> getPath() const { return pathPoints; }
     void setPath (const std::vector<migr::PathPoint>&);
     bool loadCustomLayout (const juce::File&, juce::String& error);
+    bool setCustomLayout (const std::vector<Spatial::Speaker>&, const juce::String& name, juce::String& error);
+    const migr::Gesture& gestureRef (int slot) const { return gestures[(size_t) juce::jlimit (0, migr::kGestureSlots - 1, slot)]; }
+    migr::Gesture getGesture (int slot) const { return slot >= 0 && slot < migr::kGestureSlots ? gestures[(size_t) slot] : migr::Gesture(); }
+    void setGesture (int slot, const migr::Gesture&);
     bool saveCustomLayout (const juce::File&) const;
     const std::vector<Spatial::Speaker>& customSpeakers() const { return customSp; }
     juce::String customName() const { return customLayoutName; }
@@ -83,6 +87,7 @@ private:
     std::vector<Spatial::Speaker> customSp;
     juce::String customLayoutName;
     std::vector<migr::PathPoint> pathPoints;
+    std::array<migr::Gesture, migr::kGestureSlots> gestures;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MigrationsProcessor)
 };
