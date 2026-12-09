@@ -109,8 +109,91 @@ struct SourceParams
     float swarmDb = 0, swarmShare = 1;     // this source's swarm: level, and share of the agents
 };
 
+// ---- modulation -------------------------------------------------------------------------
+constexpr int kLfos = 16, kModSlots = 16;
+enum LfoShape { LfoSine, LfoTriangle, LfoSawUp, LfoSawDown, LfoSquare, LfoRandomStep, LfoRandomSmooth, numLfoShapes };
+inline juce::StringArray lfoShapeNames()    { return { "Sine", "Triangle", "Saw up", "Saw down", "Square", "Random S&H", "Random smooth" }; }
+inline juce::StringArray lfoDivNames()      { return { "1/32", "1/16", "1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars", "8 bars", "16 bars", "32 bars" }; }
+inline double lfoDivBars (int i)            { static const double b[] = { 1.0 / 32, 1.0 / 16, 1.0 / 8, 0.25, 0.5, 1, 2, 4, 8, 16, 32 }; return b[juce::jlimit (0, 10, i)]; }
+inline juce::StringArray dopplerRangeNames(){ return { "Safe (pitch x0.25 to x4)", "Wild (pitch x0.05 to x20)" }; }
+
+// What a modulation slot can move: shared settings, then the same 7 fields for "all sources"
+// and for each source. Index 0 = nothing.
+enum ModGlobal { MGFormRadius, MGFormRotate, MGFormSpread, MGFormHeight, MGFormWobble,
+                 MGCentreAz, MGCentreEl, MGCentreDist, MGCentreSpeed, MGPathSize,
+                 MGSwarmSpread, MGSwarmSpeed, MGCohesion, MGSeparation, MGSwell,
+                 MGDoppler, MGFocus, numModGlobal };
+enum ModSrcField { MSAz, MSEl, MSDist, MSOffset, MSSpeed, MSWidth, MSLevel, numModSrcFields };
+constexpr int kModAllBase = 1 + numModGlobal;
+constexpr int kModSrcBase = kModAllBase + numModSrcFields;
+constexpr int kModDests   = kModSrcBase + kMaxSources * numModSrcFields;
+
+struct ModDestInfo { const char* group; const char* name; const char* param; float span, lo, hi; };
+inline ModDestInfo modGlobalInfo (int g)
+{
+    static const ModDestInfo t[numModGlobal] = {
+        { "Formation", "Radius",           "formRadius",    20.0f,    0.3f,   60.0f },
+        { "Formation", "Rotation",         "formRotate",    10.0f, -150.0f,  150.0f },
+        { "Formation", "Spread",           "formSpread",     1.0f,    0.0f,    1.0f },
+        { "Formation", "Height",           "formHeight",    10.0f,  -20.0f,   20.0f },
+        { "Formation", "Wobble",           "formWobble",     1.0f,    0.0f,    1.0f },
+        { "Centre path", "Azimuth",        "az",           180.0f, -1e6f,   1e6f },
+        { "Centre path", "Elevation",      "el",            90.0f,  -90.0f,   90.0f },
+        { "Centre path", "Distance",       "dist",          20.0f,    0.3f,  100.0f },
+        { "Centre path", "Speed",          "speed",        100.0f,    0.0f, 3000.0f },
+        { "Centre path", "Path size",      "pathSize",      50.0f,    1.0f,  200.0f },
+        { "Swarm", "Spread",               "spread",        20.0f,    0.5f,   60.0f },
+        { "Swarm", "Speed",                "swarmSpeed",    20.0f,    0.0f,  500.0f },
+        { "Swarm", "Cohesion",             "cohesion",       1.0f,    0.0f,    1.0f },
+        { "Swarm", "Separation",           "separation",     1.0f,    0.0f,    1.0f },
+        { "Swarm", "Swell",                "swell",          1.0f,    0.0f,    1.0f },
+        { "Sound", "Doppler amount",       "dopplerAmount",  1.0f,    0.0f,    1.0f },
+        { "Sound", "Focus",                "focus",          1.0f,    0.0f,    1.0f } };
+    return t[juce::jlimit (0, numModGlobal - 1, g)];
+}
+inline ModDestInfo modSrcInfo (int f)
+{
+    static const ModDestInfo t[numModSrcFields] = {
+        { "", "Azimuth",  "az",    180.0f, -1e6f,  1e6f },
+        { "", "Elevation","el",     90.0f, -90.0f, 90.0f },
+        { "", "Distance", "dist",   20.0f,  0.3f, 100.0f },
+        { "", "Offset",   "off",   180.0f, -1e6f,  1e6f },
+        { "", "Speed",    "speed", 100.0f,  0.0f, 3000.0f },
+        { "", "Width",    "width",  90.0f,  0.0f, 180.0f },
+        { "", "Level",    "lvl",    24.0f, -60.0f, 12.0f } };
+    return t[juce::jlimit (0, numModSrcFields - 1, f)];
+}
+// A readable name and the parameter id (empty for "all sources") of a destination
+inline juce::String modDestName (int d)
+{
+    const juce::String dot = juce::String::fromUTF8 (" \xc2\xb7 ");
+    if (d <= 0 || d >= kModDests) return "-";
+    if (d < kModAllBase) { auto i = modGlobalInfo (d - 1); return juce::String (i.group) + dot + i.name; }
+    if (d < kModSrcBase) return "All sources" + dot + modSrcInfo (d - kModAllBase).name;
+    const int k = d - kModSrcBase;
+    return "Source " + juce::String (k / numModSrcFields + 1) + dot + modSrcInfo (k % numModSrcFields).name;
+}
+inline juce::String modDestParam (int d)
+{
+    if (d <= 0 || d >= kModDests || (d >= kModAllBase && d < kModSrcBase)) return {};
+    if (d < kModAllBase) return modGlobalInfo (d - 1).param;
+    const int k = d - kModSrcBase;
+    return "s" + juce::String (k / numModSrcFields + 1) + modSrcInfo (k % numModSrcFields).param;
+}
+
+struct LfoParams
+{
+    int   shape = LfoSine, div = 5;
+    float rate = 0.5f, phase = 0, smooth = 0, random = 0;
+    bool  sync = false, bipolar = true, retrig = false;
+};
+struct ModSlot { int lfo = 0; int dest = 0; float amount = 0, spread = 1; };   // lfo 0 = off
+
 struct Params
 {
+    std::array<LfoParams, kLfos> lfo;
+    std::array<ModSlot, kModSlots> mod;
+    int   dopplerRange = 0;              // 0 safe, 1 wild
     // sources
     std::array<SourceParams, kMaxSources> src;
     bool  leadOn = false;              // with the swarm on: also hear the sources themselves
@@ -243,6 +326,7 @@ public:
     void process (juce::AudioBuffer<float>& io, int numIn, const Transport& tr, const Params& pIn)
     {
         P = pIn;
+        Pbase = pIn;
         const int nch = io.getNumChannels(), n = io.getNumSamples();
         if (sr <= 0.0 || histLen == 0) { io.clear(); return; }
 
@@ -635,6 +719,178 @@ private:
         pathPosition (S, path.data(), pathCount, mode, ((double) lo + f) / kArc, out);
     }
 
+    //==========================================================================
+    // Modulation: 16 LFOs, 16 slots. Evaluated once per control step (about 1500 times a second),
+    // added to the settings of this step; the parameters themselves (and the host automation)
+    // are never changed.
+    static float smoothRandomAt (uint32_t seed, double x)
+    {
+        const double f = std::floor (x);
+        const float a = hash01 ((int) seed, (int) f, 91), b = hash01 ((int) seed, (int) f + 1, 91);
+        const float t = (float) (x - f), w = 0.5f - 0.5f * std::cos (t * juce::MathConstants<float>::pi);
+        return (a + (b - a) * w) * 2.0f - 1.0f;
+    }
+
+    float lfoShapeAt (int k, double ph) const
+    {
+        const auto& L = P.lfo[(size_t) k];
+        const double f = ph - std::floor (ph);
+        float v = 0.0f;
+        switch (L.shape)
+        {
+            case LfoSine:         v = (float) std::sin (juce::MathConstants<double>::twoPi * f); break;
+            case LfoTriangle:     v = (float) (f < 0.25 ? 4 * f : f < 0.75 ? 2 - 4 * f : 4 * f - 4); break;
+            case LfoSawUp:        v = (float) (2 * f - 1); break;
+            case LfoSawDown:      v = (float) (1 - 2 * f); break;
+            case LfoSquare:       v = f < 0.5 ? 1.0f : -1.0f; break;
+            case LfoRandomStep:   v = hash01 (k * 7919 + 13, (int) std::floor (ph), 90) * 2.0f - 1.0f; break;
+            case LfoRandomSmooth: v = smoothRandomAt ((uint32_t) (k * 7919 + 13), ph); break;
+            default: break;
+        }
+        // Random: the amplitude wanders too
+        if (L.random > 0.0f) v *= 1.0f - 0.5f * L.random * (0.5f + 0.5f * smoothRandomAt ((uint32_t) (k * 31 + 500), lfoDrift[(size_t) k] * 1.7));
+        return v;
+    }
+
+    // the LFO's value for one target (0: shared, 1..16: a source, with its own phase offset)
+    float lfoValue (int k, int key, double phaseOffset, float dt)
+    {
+        auto& stamp = lfoStamp[(size_t) k][(size_t) key];
+        if (stamp == modStamp) return lfoCache[(size_t) k][(size_t) key];
+        const auto& L = P.lfo[(size_t) k];
+        float v = lfoShapeAt (k, lfoPhase[(size_t) k] + L.phase / 360.0 + phaseOffset);
+        if (! L.bipolar) v = 0.5f * (v + 1.0f);
+        auto& sm = lfoSmoothed[(size_t) k][(size_t) key];
+        if (L.smooth > 0.001f)
+        {
+            const float tau = juce::jlimit (0.0005f, 4.0f, L.smooth * L.smooth * 0.5f / juce::jmax (0.01f, lfoRateHz[(size_t) k]));
+            sm += (v - sm) * (1.0f - std::exp (-dt / tau));
+            v = sm;
+        }
+        else sm = v;
+        stamp = modStamp;
+        lfoCache[(size_t) k][(size_t) key] = v;
+        return v;
+    }
+    std::array<float, kLfos> lfoRateHz {};
+
+    void updateModulation (const Transport& tr, double offsetSec, float dt)
+    {
+        ++modStamp;
+        modGlobal.fill (0.0f);
+        for (auto& m : modSrc) m.fill (0.0f);
+        bool used[kLfos] {};
+        modOn = false; modPosition = false;
+        for (const auto& m : P.mod)
+            if (m.lfo > 0 && m.lfo <= kLfos && m.dest > 0 && m.dest < kModDests && m.amount != 0.0f)
+            {
+                used[m.lfo - 1] = true; modOn = true;
+                const int d = m.dest;
+                if (d == 1 + MGFormRadius || d == 1 + MGFormRotate || d == 1 + MGFormSpread || d == 1 + MGFormHeight || d == 1 + MGFormWobble
+                    || (d >= 1 + MGCentreAz && d <= 1 + MGPathSize) || d >= kModAllBase)
+                    modPosition = true;
+            }
+        const double bpm = tr.bpm > 1.0 ? tr.bpm : 120.0;
+        const double bpb = 4.0 * tr.numerator / juce::jmax (1, tr.denominator);
+        const bool startPlay = tr.playing && ! wasPlaying;
+        wasPlaying = tr.playing;
+        for (int k = 0; k < kLfos; ++k)
+        {
+            const auto& L = P.lfo[(size_t) k];
+            lfoDrift[(size_t) k] += dt * 0.5;
+            if (L.sync)
+            {
+                const double beats = lfoDivBars (L.div) * bpb;
+                lfoRateHz[(size_t) k] = (float) (bpm / 60.0 / beats);
+                if (tr.playing && tr.hasPpq) lfoPhase[(size_t) k] = (tr.ppq + offsetSec * bpm / 60.0) / beats;
+                else lfoPhase[(size_t) k] += dt * lfoRateHz[(size_t) k];
+            }
+            else
+            {
+                if (L.retrig && startPlay) lfoPhase[(size_t) k] = 0.0;
+                float rate = L.rate;
+                if (L.random > 0.0f) rate *= 1.0f + 0.5f * L.random * smoothRandomAt ((uint32_t) (k * 31 + 200), lfoDrift[(size_t) k]);
+                lfoRateHz[(size_t) k] = rate;
+                lfoPhase[(size_t) k] += dt * rate;
+            }
+            if (lfoPhase[(size_t) k] > 1.0e6) lfoPhase[(size_t) k] = std::fmod (lfoPhase[(size_t) k], 1.0);
+            if (used[k] || (tick & 7) == 0) viewLfo[(size_t) k].store (lfoValue (k, 0, 0.0, dt));
+        }
+
+        // the playing sources, in order, for the phase spread of "all sources"
+        int order[kMaxSources], n = 0;
+        for (int i = 0; i < kMaxSources; ++i) if (source[(size_t) i].enabled) order[n++] = i;
+
+        for (int si = 0; si < kModSlots; ++si)
+        {
+            const auto& m = P.mod[(size_t) si];
+            if (m.lfo <= 0 || m.lfo > kLfos || m.dest <= 0 || m.dest >= kModDests || m.amount == 0.0f) { viewSlot[(size_t) si].store (0.0f); continue; }
+            const int k = m.lfo - 1, d = m.dest;
+            if (d < kModAllBase)
+            {
+                const float v = lfoValue (k, 0, 0.0, dt);
+                modGlobal[(size_t) (d - 1)] += v * m.amount * modGlobalInfo (d - 1).span;
+                viewSlot[(size_t) si].store (v * m.amount);
+            }
+            else if (d < kModSrcBase)
+            {
+                const int f = d - kModAllBase;
+                float shown = 0.0f;
+                for (int r = 0; r < n; ++r)
+                {
+                    const int i = order[r];
+                    const float v = lfoValue (k, i + 1, n > 0 ? (double) m.spread * r / n : 0.0, dt);
+                    modSrc[(size_t) i][(size_t) f] += v * m.amount * modSrcInfo (f).span;
+                    if (r == 0) shown = v * m.amount;
+                }
+                viewSlot[(size_t) si].store (shown);
+            }
+            else
+            {
+                const int q = d - kModSrcBase, i = q / numModSrcFields, f = q % numModSrcFields;
+                const float v = lfoValue (k, i + 1, 0.0, dt);
+                modSrc[(size_t) i][(size_t) f] += v * m.amount * modSrcInfo (f).span;
+                viewSlot[(size_t) si].store (v * m.amount);
+            }
+        }
+
+        // apply: shared settings
+        auto add = [this] (float& field, int g)
+        {
+            const auto info = modGlobalInfo (g);
+            field = juce::jlimit (info.lo, info.hi, field + modGlobal[(size_t) g]);
+        };
+        if (modOn)
+        {
+            add (P.formRadius, MGFormRadius); add (P.formRotate, MGFormRotate); add (P.formSpread, MGFormSpread);
+            add (P.formHeight, MGFormHeight); add (P.formWobble, MGFormWobble);
+            add (P.az, MGCentreAz); add (P.el, MGCentreEl); add (P.dist, MGCentreDist);
+            add (P.speed, MGCentreSpeed); add (P.pathSize, MGPathSize);
+            add (P.spread, MGSwarmSpread); add (P.swarmSpeed, MGSwarmSpeed); add (P.cohesion, MGCohesion);
+            add (P.separation, MGSeparation); add (P.swell, MGSwell); add (P.dopplerAmount, MGDoppler); add (P.focus, MGFocus);
+            for (int i = 0; i < kMaxSources; ++i)
+            {
+                auto& sp = P.src[(size_t) i];
+                const auto& mo = modSrc[(size_t) i];
+                // azimuth / elevation / distance of a free source are added after its smoothing (control)
+                sp.offset += mo[MSOffset];
+                sp.speed = juce::jlimit (0.0f, 3000.0f, sp.speed + mo[MSSpeed]);
+                sp.width = juce::jlimit (0.0f, 180.0f, sp.width + mo[MSWidth]);
+                if (sp.levelDb > -100.0f) sp.levelDb = juce::jlimit (-60.0f, 12.0f, sp.levelDb + mo[MSLevel]);
+                // on a path the shape itself moves
+                if (sp.pathMode != PathFree) { sp.az += mo[MSAz]; sp.el = juce::jlimit (-90.0f, 90.0f, sp.el + mo[MSEl]); sp.dist = juce::jlimit (0.3f, 100.0f, sp.dist + mo[MSDist]); }
+            }
+        }
+        // what the sliders show (every 8th step is plenty)
+        if ((tick & 7) == 0)
+        {
+            for (int g = 0; g < numModGlobal; ++g) viewModOffset[(size_t) (1 + g)].store (modGlobal[(size_t) g]);
+            for (int i = 0; i < kMaxSources; ++i)
+                for (int f = 0; f < numModSrcFields; ++f)
+                    viewModOffset[(size_t) (kModSrcBase + i * numModSrcFields + f)].store (modSrc[(size_t) i][(size_t) f]);
+        }
+    }
+
     // A recorded gesture, played with its own timing. While the host plays it is tied to the song
     // position where it was recorded; Snap stretches it to whole bars; Rate plays it faster or slower.
     void advanceGesture (PathState& ps, const PathShape& S, const Transport& tr, double offsetSec, float dt, int slot, float out[3])
@@ -708,6 +964,16 @@ private:
     {
         const float dt = (float) kCtrl / (float) sr;
         ++tick;
+        P = Pbase;
+        updateModulation (tr, offsetSec, dt);
+        // a jump of the host transport (loop, click on the timeline): sources fade instead of sweeping
+        {
+            const double now = tr.timeSec + offsetSec;
+            const bool jumped = tr.playing && tr.hasTime && lastTrTime >= 0.0 && std::abs (now - (lastTrTime + dt)) > 0.05;
+            lastTrTime = (tr.playing && tr.hasTime) ? now : -1.0;
+            if (jumped)
+                for (auto& s : source) if (s.init && ! s.jumping) s.jumping = true;
+        }
         {
             const juce::SpinLock::ScopedTryLockType sl (pathLock);
             if (sl.isLocked() && pathInVersion != pathVersion) { path = pathIn; pathCount = pathInCount; pathVersion = pathInVersion; }
@@ -750,11 +1016,13 @@ private:
         {
             if (P.pathMode == PathFree)
             {
-                if (! groupInit) { gAz = P.az; gEl = P.el; gDist = P.dist; }
-                float dAz = P.az - gAz;
+                if (! groupInit) { gAz = Pbase.az; gEl = Pbase.el; gDist = Pbase.dist; }
+                float dAz = Pbase.az - gAz;
                 dAz -= 360.0f * std::round (dAz / 360.0f);
-                gAz += dAz * smoothA; gEl += (P.el - gEl) * smoothA; gDist += (P.dist - gDist) * smoothA;
-                Spatial::toXYZ (gAz, gEl, gDist, centre[0], centre[1], centre[2]);
+                gAz += dAz * smoothA; gEl += (Pbase.el - gEl) * smoothA; gDist += (Pbase.dist - gDist) * smoothA;
+                // the modulation is added after the smoothing, so fast LFOs stay fast
+                Spatial::toXYZ (gAz + modGlobal[MGCentreAz], juce::jlimit (-90.0f, 90.0f, gEl + modGlobal[MGCentreEl]),
+                                juce::jlimit (0.3f, 100.0f, gDist + modGlobal[MGCentreDist]), centre[0], centre[1], centre[2]);
             }
             else
             {
@@ -805,22 +1073,49 @@ private:
                     const float x = off[0] * std::cos (a) + off[1] * std::sin (a), y = -off[0] * std::sin (a) + off[1] * std::cos (a);
                     off[0] = x; off[1] = y;
                 }
+                if (modOn)
+                {
+                    // modulation of a source in the formation: azimuth turns its place, distance moves
+                    // it in or out, elevation lifts it
+                    const auto& mo = modSrc[(size_t) i];
+                    if (mo[MSAz] != 0.0f)
+                    {
+                        const float a = mo[MSAz] * 0.0174533f;
+                        const float x = off[0] * std::cos (a) + off[1] * std::sin (a), y = -off[0] * std::sin (a) + off[1] * std::cos (a);
+                        off[0] = x; off[1] = y;
+                    }
+                    const float len = std::sqrt (off[0] * off[0] + off[1] * off[1]);
+                    if (mo[MSDist] != 0.0f && len > 0.01f)
+                    {
+                        const float sc = juce::jmax (0.0f, len + mo[MSDist]) / len;
+                        off[0] *= sc; off[1] *= sc;
+                    }
+                    if (mo[MSEl] != 0.0f) off[2] += juce::jmax (1.0f, len) * std::sin (juce::jlimit (-90.0f, 90.0f, mo[MSEl]) * 0.0174533f);
+                }
                 for (int k = 0; k < 3; ++k) target[k] = centre[k] + off[k];
-                if (s.init) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 2.0f);
+                const bool fastForm = std::abs (P.formRotate) > 2.0f || modPosition || P.sync || P.speed > 100.0f;
+                if (s.init && ! fastForm) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 2.0f);
+                fastLimit[(size_t) i] = fastForm ? 1.0e6f : 200.0f;
             }
             else if (sp.pathMode == PathFree)
             {
-                if (! s.init) { s.sAz = sp.az; s.sEl = sp.el; s.sDist = sp.dist; }
-                float dAz = sp.az - s.sAz;
+                const auto& bp = Pbase.src[(size_t) i];
+                if (! s.init) { s.sAz = bp.az; s.sEl = bp.el; s.sDist = bp.dist; }
+                float dAz = bp.az - s.sAz;
                 dAz -= 360.0f * std::round (dAz / 360.0f);
-                s.sAz += dAz * smoothA; s.sEl += (sp.el - s.sEl) * smoothA; s.sDist += (sp.dist - s.sDist) * smoothA;
-                Spatial::toXYZ (s.sAz, s.sEl, s.sDist, target[0], target[1], target[2]);
+                s.sAz += dAz * smoothA; s.sEl += (bp.el - s.sEl) * smoothA; s.sDist += (bp.dist - s.sDist) * smoothA;
+                const auto& mo = modSrc[(size_t) i];
+                Spatial::toXYZ (s.sAz + mo[MSAz], juce::jlimit (-90.0f, 90.0f, s.sEl + mo[MSEl]),
+                                juce::jlimit (0.3f, 100.0f, s.sDist + mo[MSDist]), target[0], target[1], target[2]);
+                fastLimit[(size_t) i] = modPosition ? 1.0e6f : 200.0f;
             }
             else
             {
                 const PathShape S { sp.az, sp.el, sp.dist, P.pathSize, P.seed + i * 17, P.loopDrawn };
                 advancePath (s.path, S, sp.pathMode, sp.speed, tr, offsetSec, dt, i, target, i + 1);
-                if (s.init) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 5.0f);
+                const bool fastPath = sp.speed > 100.0f || P.sync || sp.pathMode == PathGesture || modPosition;
+                if (s.init && ! fastPath) for (int k = 0; k < 3; ++k) target[k] = s.pos[k] + (target[k] - s.pos[k]) * juce::jmin (1.0f, smoothA * 5.0f);
+                fastLimit[(size_t) i] = fastPath ? 1.0e6f : 200.0f;
             }
             if (liveOn[(size_t) i + 1].load())
             {
@@ -871,7 +1166,8 @@ private:
             const float dx = target[0] - s.pos[0], dy = target[1] - s.pos[1], dz = target[2] - s.pos[2];
             vel = std::sqrt (dx * dx + dy * dy + dz * dz) / dt;
             // a teleport (transport jump, path change): fade out, move, fade in, no Doppler sweep
-            if (vel > 200.0f) { s.jumping = true; vel = 0.0f; }
+            // fast on purpose (extreme speeds, tempo sync, gestures, modulation): no teleport check
+            if (vel > fastLimit[(size_t) i]) { s.jumping = true; vel = 0.0f; }
         }
         if (! s.jumping)
         {
@@ -929,7 +1225,7 @@ private:
     // Doppler delay may change by at most 0.75 sample per sample (pitch 0.25x to 4x)
     float slewDelay (float from, float to) const
     {
-        const float maxUp = 0.75f * kCtrl, maxDown = 3.0f * kCtrl;
+        const float maxUp = (P.dopplerRange == 1 ? 0.95f : 0.75f) * kCtrl, maxDown = (P.dopplerRange == 1 ? 19.0f : 3.0f) * kCtrl;
         return juce::jlimit (from - maxDown, from + maxUp, to);
     }
 
@@ -2022,7 +2318,23 @@ private:
 
     //==========================================================================
     double sr = 0.0;
-    Params P;
+    Params P, Pbase;          // P: the settings with the modulation applied, for this control step
+
+    // ---- modulation state
+    std::array<double, kLfos> lfoPhase {}, lfoDrift {};
+    std::array<std::array<float, kMaxSources + 1>, kLfos> lfoSmoothed {};
+    std::array<std::array<int, kMaxSources + 1>, kLfos> lfoStamp {};
+    std::array<std::array<float, kMaxSources + 1>, kLfos> lfoCache {};
+    std::array<float, numModGlobal> modGlobal {};
+    std::array<std::array<float, numModSrcFields>, kMaxSources> modSrc {};
+    bool modOn = false, modPosition = false, wasPlaying = false;
+    int modStamp = 0;
+    double lastTrTime = -1.0;
+public:
+    std::array<std::atomic<float>, kLfos> viewLfo {};
+    std::array<std::atomic<float>, kModDests> viewModOffset {};    // what the modulation adds now, in the parameter's units
+    std::array<std::atomic<float>, kModSlots> viewSlot {};         // each slot's current output (-1..1 x amount)
+private:
     std::atomic<const Spatial::Layout*> pendingLayout { nullptr };
     const Spatial::Layout* layout = nullptr;
     std::vector<Spatial::Speaker> bedLayout, revDirs;   // built once in the constructor
@@ -2082,6 +2394,7 @@ private:
     std::array<std::atomic<float>, kGestureSlots> liveX {}, liveY {}, liveZ {};
     double formClock = 0.0;
     std::atomic<int> pingRequest { -1 };
+    std::array<float, kMaxSources> fastLimit {};
     int pingChannel = -1, pingLeft = 0, pingLen = 0;
     uint32_t pingRng = 12345;
     std::array<Group, kMaxSources> grp {};

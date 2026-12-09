@@ -17,6 +17,14 @@ int main (int argc, char** argv)
     set ("s4follow", 0); set ("s4path", 2); set ("s4az", 60); set ("s4dist", 5); set ("s4speed", 14); set ("pathSize", 18);
     if (stadium) { p.applySwarmPreset (2); }
     if (mode == "flock" || mode == "persource") p.applySwarmPreset (0);
+    if (mode == "mod" || mode == "modscene")
+    {
+        set ("lfo1rate", 0.5f); set ("mod1lfo", 1); set ("mod1dest", (float) migr::kModAllBase); set ("mod1amt", 0.3f);
+        set ("lfo2shape", (float) migr::LfoRandomSmooth); set ("lfo2rate", 1.5f); set ("lfo2smooth", 0.4f);
+        set ("mod2lfo", 2); set ("mod2dest", (float) (1 + migr::MGFormRadius)); set ("mod2amt", 0.25f);
+        set ("lfo3shape", (float) migr::LfoSquare); set ("lfo3sync", 1); set ("lfo3div", 3);
+        set ("mod3lfo", 3); set ("mod3dest", (float) (migr::kModSrcBase + migr::MSLevel)); set ("mod3amt", -0.5f);
+    }
     if (mode.contains ("persource") || mode == "stadiumper") { set ("swarmMode", 1); set ("spread", 3); set ("s2swShare", 0.5f); }
     juce::MessageManager::getInstance()->runDispatchLoopUntil (300);   // the layout gets built on the message thread
     juce::AudioBuffer<float> buf (64, 512);
@@ -36,7 +44,7 @@ int main (int argc, char** argv)
     {
         juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
         me->closePanels();
-        me->showTab (mode == "speakers" ? 2 : (mode == "gesture" || mode == "top" || mode == "3d") ? 0 : t);
+        me->showTab (mode == "mod" ? 3 : mode == "speakers" ? 2 : (mode == "gesture" || mode == "top" || mode == "3d" || mode == "modscene") ? 0 : t);
         juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
         if (mode == "speakers") me->getContent().openSpeakerEditor();
         if (mode == "top") me->getContent().setTopView (true);

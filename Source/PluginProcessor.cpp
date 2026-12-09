@@ -69,7 +69,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
         add (new APF (pid (id + "el"), nm + "Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
         add (new APF (pid (id + "dist"), nm + "Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 4.0f, unit ("m", 1)));
         add (new APC (pid (id + "path"), nm + "Path", pathModeNames(), PathFree));
-        add (new APF (pid (id + "speed"), nm + "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
+        add (new APF (pid (id + "speed"), nm + "Speed", skewed (0.0f, 3000.0f, 60.0f, 0.01f), 5.0f, unit ("m/s", 1)));
         add (new APF (pid (id + "swDb"), nm + "Swarm Level", NR (-60.0f, 12.0f, 0.1f), 0.0f, decibels (true)));
         add (new APF (pid (id + "swShare"), nm + "Swarm Share", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     }
@@ -82,7 +82,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APC (pid ("formation"), "Formation", formationNames(), FormCircle));
     add (new APC (pid ("formCentre"), "Formation Centre", centreNames(), 0));
     add (new APF (pid ("formRadius"), "Formation Radius", skewed (0.3f, 60.0f, 6.0f, 0.01f), 6.0f, unit ("m", 1)));
-    add (new APF (pid ("formRotate"), "Formation Rotation", NR (-2.0f, 2.0f, 0.001f, 0.6f, true), 0.05f, unit ("turn/s", 2)));
+    // half of each side of the slider covers -2..+2 turn/s, the rest goes up to 150 (audio rate)
+    add (new APF (pid ("formRotate"), "Formation Rotation", NR (-150.0f, 150.0f, 0.001f, 0.16f, true), 0.05f, unit ("turn/s", 2)));
     add (new APF (pid ("formSpread"), "Formation Spread", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
     add (new APF (pid ("formHeight"), "Formation Height", NR (-60.0f, 60.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
     add (new APF (pid ("formWobble"), "Formation Wobble", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
@@ -92,7 +93,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APF (pid ("el"), "Path Elevation", NR (-90.0f, 90.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
     add (new APF (pid ("dist"), "Path Distance", skewed (0.3f, 100.0f, 5.0f, 0.01f), 6.0f, unit ("m", 1)));
     add (new APC (pid ("pathMode"), "Path", pathModeNames(), PathFree));
-    add (new APF (pid ("speed"), "Speed", skewed (0.0f, 60.0f, 8.0f, 0.01f), 5.0f, unit ("m/s", 1)));
+    add (new APF (pid ("speed"), "Speed", skewed (0.0f, 3000.0f, 60.0f, 0.01f), 5.0f, unit ("m/s", 1)));
     add (new APF (pid ("pathSize"), "Path Size", skewed (1.0f, 200.0f, 20.0f, 0.1f), 20.0f, unit ("m", 1)));
     add (new APF (pid ("smoothing"), "Smoothing", skewed (5.0f, 1000.0f, 80.0f, 1.0f), 60.0f, unit ("ms", 0)));
     add (new APB (pid ("reverse"), "Reverse", false));
@@ -125,7 +126,36 @@ juce::AudioProcessorValueTreeState::ParameterLayout MigrationsProcessor::createL
     add (new APB (pid ("swarmOn"), "Swarm", false));
     add (new API (pid ("agents"), "Agents", 1, kMaxAgents, 48));
     add (new APF (pid ("spread"), "Spread", skewed (0.5f, 100.0f, 10.0f, 0.1f), 8.0f, unit ("m", 1)));
-    add (new APF (pid ("swarmSpeed"), "Swarm Speed", skewed (0.0f, 30.0f, 5.0f, 0.01f), 4.0f, unit ("m/s", 1)));
+    add (new APF (pid ("swarmSpeed"), "Swarm Speed", skewed (0.0f, 500.0f, 30.0f, 0.01f), 4.0f, unit ("m/s", 1)));
+    add (new APC (pid ("dopplerRange"), "Doppler Range", dopplerRangeNames(), 0));
+
+    // ---- modulation: 16 LFOs and 16 slots
+    for (int k = 1; k <= kLfos; ++k)
+    {
+        const juce::String id = "lfo" + juce::String (k), nm = "LFO " + juce::String (k) + " ";
+        add (new APC (pid (id + "shape"), nm + "Shape", lfoShapeNames(), LfoSine));
+        add (new APF (pid (id + "rate"), nm + "Rate", skewed (0.01f, 150.0f, 2.0f, 0.001f), 0.5f, unit ("Hz", 2)));
+        add (new APB (pid (id + "sync"), nm + "Sync", false));
+        add (new APC (pid (id + "div"), nm + "Sync Length", lfoDivNames(), 5));
+        add (new APF (pid (id + "phase"), nm + "Phase", NR (0.0f, 360.0f, 0.1f), 0.0f, unit (DEGREE, 0)));
+        add (new APF (pid (id + "smooth"), nm + "Smooth", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+        add (new APF (pid (id + "rand"), nm + "Random", NR (0.0f, 1.0f, 0.001f), 0.0f, percent()));
+        add (new APB (pid (id + "bi"), nm + "Bipolar", true));
+        add (new APB (pid (id + "retrig"), nm + "Retrigger", false));
+    }
+    {
+        juce::StringArray lfoNames { "Off" };
+        for (int k = 1; k <= kLfos; ++k) lfoNames.add ("LFO " + juce::String (k));
+        for (int n = 1; n <= kModSlots; ++n)
+        {
+            const juce::String id = "mod" + juce::String (n), nm = "Mod " + juce::String (n) + " ";
+            add (new APC (pid (id + "lfo"), nm + "Source", lfoNames, 0));
+            add (new juce::AudioParameterInt (pid (id + "dest"), nm + "Destination", 0, kModDests - 1, 0,
+                                              juce::AudioParameterIntAttributes().withStringFromValueFunction ([] (int v, int) { return modDestName (v); })));
+            add (new APF (pid (id + "amt"), nm + "Amount", NR (-1.0f, 1.0f, 0.001f), 0.0f, percent()));
+            add (new APF (pid (id + "spread"), nm + "Phase Spread", NR (0.0f, 1.0f, 0.001f), 1.0f, percent()));
+        }
+    }
     add (new APF (pid ("cohesion"), "Cohesion", NR (0.0f, 1.0f, 0.001f), 0.5f, percent()));
     add (new APF (pid ("separation"), "Separation", NR (0.0f, 1.0f, 0.001f), 0.4f, percent()));
     add (new APF (pid ("alignment"), "Alignment", NR (0.0f, 1.0f, 0.001f), 0.6f, percent()));
@@ -204,6 +234,14 @@ MigrationsProcessor::MigrationsProcessor()
     for (int n = 0; n < kMaxSources; ++n)
         for (int k = 0; k < 14; ++k)
             srcParam[(size_t) n][(size_t) k] = apvts.getRawParameterValue ("s" + juce::String (n + 1) + fields[k]);
+    static const char* const lf[9] = { "shape", "rate", "sync", "div", "phase", "smooth", "rand", "bi", "retrig" };
+    for (int k = 0; k < kLfos; ++k)
+        for (int j = 0; j < 9; ++j)
+            lfoParam[(size_t) k][(size_t) j] = apvts.getRawParameterValue ("lfo" + juce::String (k + 1) + lf[j]);
+    static const char* const mf[4] = { "lfo", "dest", "amt", "spread" };
+    for (int n = 0; n < kModSlots; ++n)
+        for (int j = 0; j < 4; ++j)
+            modParam[(size_t) n][(size_t) j] = apvts.getRawParameterValue ("mod" + juce::String (n + 1) + mf[j]);
     refreshLayout (true);
     startTimerHz (20);
 }
@@ -243,6 +281,22 @@ void MigrationsProcessor::readParams (Params& p) const
     auto i = [&f]   (const char* id) { return (int) std::lround (f (id)); };
     auto b = [&f]   (const char* id) { return f (id) > 0.5f; };
 
+    for (int k = 0; k < kLfos; ++k)
+    {
+        const auto& q = lfoParam[(size_t) k];
+        auto& L = p.lfo[(size_t) k];
+        L.shape = (int) std::lround (q[0]->load()); L.rate = q[1]->load(); L.sync = q[2]->load() > 0.5f;
+        L.div = (int) std::lround (q[3]->load()); L.phase = q[4]->load(); L.smooth = q[5]->load(); L.random = q[6]->load();
+        L.bipolar = q[7]->load() > 0.5f; L.retrig = q[8]->load() > 0.5f;
+    }
+    for (int n = 0; n < kModSlots; ++n)
+    {
+        const auto& q = modParam[(size_t) n];
+        auto& m = p.mod[(size_t) n];
+        m.lfo = (int) std::lround (q[0]->load()); m.dest = (int) std::lround (q[1]->load());
+        m.amount = q[2]->load(); m.spread = q[3]->load();
+    }
+    p.dopplerRange = i ("dopplerRange");
     for (int n = 0; n < kMaxSources; ++n)
     {
         const auto& q = srcParam[(size_t) n];

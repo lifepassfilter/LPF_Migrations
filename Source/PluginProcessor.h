@@ -73,6 +73,8 @@ private:
 
     migr::Params params;
     std::array<std::array<std::atomic<float>*, 14>, migr::kMaxSources> srcParam {};
+    std::array<std::array<std::atomic<float>*, 9>, migr::kLfos> lfoParam {};
+    std::array<std::array<std::atomic<float>*, 4>, migr::kModSlots> modParam {};
     juce::ValueTree abState[2];
     int ab = 0;
     double blockSeconds = 0.01;

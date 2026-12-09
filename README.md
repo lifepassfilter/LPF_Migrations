@@ -11,7 +11,7 @@ In your host it appears as **Migrations (Life Pass Filter)**.
 
 ![Scene](screenshot-scene.png)
 
-Version 0.4: **up to 16 inputs as 16 sources**, a swarm that **follows its sources** (mixed or one per source), a **stadium crowd**, **recorded mouse gestures** and **speeds in bars**, a **3D view**, and **your own speakers** edited in the plugin. See *Not built yet* at the end.
+Version 0.5: **up to 16 inputs as 16 sources**, a swarm that **follows its sources**, a **stadium crowd**, **recorded gestures** and **speeds in bars**, a **3D view**, **your own speakers**, **absurd speeds** and a **modulation matrix** (16 LFOs, 16 slots). See *Not built yet* at the end.
 
 ## Download
 
@@ -43,7 +43,7 @@ The binaries are not signed.
 (*Route → Track channels*). The plugin's outputs 1-64 go straight to the track channels.
 The *Output & Safety* view tells you how many channels the format needs and warns you when the track is too narrow.
 
-## The three views
+## The four views
 
 ### Scene — 16 sources, a formation, paths
 
@@ -56,8 +56,10 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 - **The strip** at the top: *ALL* (the formation and the shared settings) and sources 1 to 16, with their colour, number and input
   (dimmed when silent or off, M = muted, S = solo). `[` and `]` step through them.
 - **Formation** (default: *Circle* around you): the playing sources share a *Circle*, a *Line*, a *Grid* or a *Random swarm*
-  with a *Radius*, *Rotation* (turns per second, either way), *Spread*, *Height* and *Wobble*. Its centre is *Around you*, or
+  with a *Radius*, *Rotation* (turns per second, either way: the first half of each side of the slider covers 0 to 2,
+  the rest goes up to 150 turns per second, an audio-rate spin), *Spread*, *Height* and *Wobble*. Its centre is *Around you*, or
   *On the path*: placed anywhere, or moving on *Orbit*, *Pass-by*, *Figure 8*, *Random walk*, *Drawn* or *Gesture*, at a speed in m/s
+  (0 to 3000 m/s: half the slider covers 0 to 60, the rest is for absurd speeds)
   (or in bars, see *Timing*). *Off* lets every source go its own way.
 - **Gesture** (path mode): record a movement with the mouse and the source replays it with your timing. Press *Record gesture*
   (or **R** in the scene), then hold the mouse button and move; release to stop. *Starts*: *On host play* (default: the
@@ -85,7 +87,9 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 - **Sound**: every source is read from a delay line whose length follows its distance (343 m/s), so moving sources change pitch
   exactly as they would in air; *Doppler amount* scales this. *Air* darkens far sounds, *Distance law* sets how fast the level falls
   (1 = natural), *Occlusion* muffles, *Focus* blurs the direction, *Near-field* adds low end closer than 1 m. A jump (transport move,
-  path change) fades out and in instead of sweeping the pitch.
+  path change) fades out and in instead of sweeping the pitch. *Doppler range*: *Safe* keeps the pitch between x0.25 and x4,
+  *Wild* lets it go from x0.05 to x20 for extreme speeds. At extreme speeds (or with tempo sync, gestures or modulation) the
+  position smoothing steps aside so fast movements stay fast.
 - **Room**: a shoe-box room around you gives six early reflections (walls, floor, ceiling) placed in space, plus a
   16-line feedback delay network for the diffuse tail, spread over every output. Presets: dry, small room, studio,
   medium and large hall, cathedral, forest, open field, stadium.
@@ -124,6 +128,24 @@ The *Output & Safety* view tells you how many channels the format needs and warn
 - **Reading**: *Voices read* says how each voice reads your sources: *Live (same words)* — everyone plays what comes in,
   delayed and detuned — or *Grains (different words)* — each call picks another moment of the last seconds (the crowd mode).
   *Seed* fixes the random draw (places, delays, detunes, who speaks when): the same seed and settings give the same swarm, so renders repeat.
+
+### Mod — 16 LFOs and a matrix
+
+![Mod](screenshot-mod.png)
+
+- **16 LFOs**: *Sine*, *Triangle*, *Saw up*, *Saw down*, *Square*, *Random S&H* (steps) and *Random smooth* (a drift);
+  *Rate* 0.01 to 150 Hz, or *Sync to tempo* (1/32 to 32 bars, locked to the song position); *Phase*; *Smooth* (rounds corners
+  and jumps); *Random* (speed and depth wander a little); *Bipolar* (both ways around the setting, or only adding);
+  *Restart on play*. Each tile shows its LFO moving; the ones in use are orange.
+- **Matrix, 16 slots**: *Source* (an LFO) > *Destination* > *Amount* (-100 to +100 %: 100 % is the destination's full swing,
+  for example 180 degrees for an azimuth or 20 m for a distance). Destinations: formation (radius, rotation, spread, height,
+  wobble), centre path (azimuth, elevation, distance, speed, path size), swarm (spread, speed, cohesion, separation, swell),
+  sound (Doppler amount, focus), one source, or **all sources** (azimuth, elevation, distance, offset, speed, width, level).
+- **Phase spread** (all sources): each playing source gets the LFO a little later (100 %: spread over one cycle), so one slot
+  makes the whole formation ripple. A source in the formation turns (azimuth), moves in and out (distance) or lifts (elevation)
+  around its place.
+- The modulation is added on top of the settings: it never writes to the parameters or to your automation. A modulated slider
+  shows an orange line from its setting to where the modulation takes it now. Everything is saved with the session.
 
 ### Output & Safety
 
@@ -170,8 +192,8 @@ tick *Manual delay and gain per speaker* (hidden columns otherwise) to type them
 - **NaN / Inf guard** (always on): bad input samples are ignored; if a number goes wrong inside, the block is silenced
   and the engine restarts cleanly with a fade-in. The status shows how many times it happened.
 - **DC blocker**, **fade-in** (0.3 s on load and after a panic), smooth fades when you change the output format.
-- **Doppler limits**: the delay can change by at most 0.75 sample per sample (pitch between 0.25× and 4×), and
-  jumps fade instead of sweeping.
+- **Doppler limits**: in *Safe* range the delay can change by at most 0.75 sample per sample (pitch between 0.25× and 4×);
+  *Wild* allows 0.05× to 20×. Transport jumps fade instead of sweeping.
 - **PANIC** (footer): fades every output to silence, clears the room and the swarm, then fades back in.
 - **CPU guard**: if a block takes more than the set share of its time, the swarm plays fewer agents until things calm down.
 - **Mute when the track is too narrow** (optional): silence instead of playing only the first channels.

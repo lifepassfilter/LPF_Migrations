@@ -189,6 +189,30 @@ SliderRow::SliderRow (Ctx& c, const String& paramID, const String& label) : ctx 
     }
     slider.onValueChange = [this] { refreshText(); };
     refreshText();
+    for (int d = 1; d < migr::kModDests; ++d) if (migr::modDestParam (d) == paramID) { modIndex = d; break; }
+    if (modIndex > 0) startTimerHz (20);
+}
+
+void SliderRow::timerCallback()
+{
+    const float v = ctx.proc.engine.viewModOffset[(size_t) modIndex].load();
+    if (std::abs (v - modShown) > 1e-4f || (v == 0.0f) != (modShown == 0.0f)) { modShown = v; repaint(); }
+}
+
+// a modulated slider: a line from the set value to where the modulation takes it now
+void SliderRow::paintOverChildren (Graphics& g)
+{
+    if (modIndex <= 0 || modShown == 0.0f || param == nullptr) return;
+    const auto& r = slider.getRange();
+    const double base = slider.getValue();
+    const double now = jlimit (r.getStart(), r.getEnd(), base + (double) modShown);
+    const float x0 = (float) slider.getX() + (float) slider.getPositionOfValue (base);
+    const float x1 = (float) slider.getX() + (float) slider.getPositionOfValue (now);
+    const float y = (float) slider.getBottom() - 4.0f;
+    const Colour c (0xffffa24c);
+    g.setColour (c.withAlpha (0.8f));
+    g.drawLine (jmin (x0, x1), y, jmax (x0, x1), y, 2.0f);
+    g.fillEllipse (Rectangle<float> (7, 7).withCentre ({ x1, y }));
 }
 
 void SliderRow::refreshText()
@@ -1246,7 +1270,7 @@ void SceneView::drawRecordBanner (Graphics& g)
         const float sec = cap.empty() ? 0.0f : cap.back().t;
         const double bpb = jmax (1, e.viewBeatsPerBarX4.load()) / 4.0;
         line1 = "Recording  " + String (sec, 1) + " s";
-        line2 = String (sec * capBpm / 60.0 / bpb, 1) + " bars at " + String (roundToInt (capBpm)) + " BPM  ·  release to stop";
+        line2 = String (sec * capBpm / 60.0 / bpb, 1) + " bars at " + String (roundToInt (capBpm)) + " BPM, release to stop";
     }
     else if (waitingForPlay) { line1 = "Waiting for the host to play"; line2 = "keep the mouse button down, press play"; }
     else
@@ -2371,6 +2395,273 @@ void SpeakerEditor::resized()
     check.setBounds (right.reduced (2, 4));
 }
 
+//==============================================================================
+namespace
+{
+    // One slot of the matrix: on / LFO, destination (menu), amount, phase spread, live output.
+    class SlotRow : public Component
+    {
+    public:
+        SlotRow (Ctx& c, int n) : ctx (c), slot (n)
+        {
+            const String id = "mod" + String (n + 1);
+            auto* lp = dynamic_cast<AudioParameterChoice*> (paramOf (c, id + "lfo"));
+            if (lp) for (int i = 0; i < lp->choices.size(); ++i) lfo.addItem (lp->choices[i], i + 1);
+            lfo.setTitle ("Slot " + String (n + 1) + " source");
+            lfoAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (c.proc.apvts, id + "lfo", lfo);
+            destP = paramOf (c, id + "dest");
+            dest.setTitle ("Slot " + String (n + 1) + " destination");
+            dest.onClick = [this] { showMenu(); };
+            for (auto* sl : { &amount, &spread })
+            {
+                sl->setSliderStyle (Slider::LinearHorizontal);
+                sl->setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+            }
+            amount.setTitle ("Slot " + String (n + 1) + " amount");
+            spread.setTitle ("Slot " + String (n + 1) + " phase spread");
+            amount.setDoubleClickReturnValue (true, 0.0);
+            spread.setDoubleClickReturnValue (true, 1.0);
+            amountAtt = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (c.proc.apvts, id + "amt", amount);
+            spreadAtt = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (c.proc.apvts, id + "spread", spread);
+            amount.onValueChange = [this] { repaint(); };
+            for (auto* comp : std::initializer_list<Component*> { &lfo, &dest, &amount, &spread }) addAndMakeVisible (comp);
+            refresh();
+        }
+        void refresh()
+        {
+            const int d = destP ? roundToInt (destP->convertFrom0to1 (destP->getValue())) : 0;
+            if (d != shownDest)
+            {
+                shownDest = d;
+                dest.setButtonText (d == 0 ? String ("Choose a destination...") : migr::modDestName (d));
+                spread.setEnabled (d >= migr::kModAllBase && d < migr::kModSrcBase);
+                spread.setAlpha (spread.isEnabled() ? 1.0f : 0.3f);
+            }
+            const float v = ctx.proc.engine.viewSlot[(size_t) slot].load();
+            if (std::abs (v - live) > 1e-3f) { live = v; repaint (meter); }
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (0, 2);
+            r.removeFromLeft (26);
+            lfo.setBounds (r.removeFromLeft (92));
+            r.removeFromLeft (6);
+            dest.setBounds (r.removeFromLeft (220));
+            r.removeFromLeft (6);
+            meter = r.removeFromRight (46).reduced (4, 6);
+            spread.setBounds (r.removeFromRight (84));
+            amountLabel = r.removeFromRight (50);
+            amount.setBounds (r);
+        }
+        void paint (Graphics& g) override
+        {
+            const auto& t = ctx.lnf.theme();
+            g.setColour (t.dim);
+            g.setFont (ctx.settings.mono (12.0f));
+            g.drawText (String (slot + 1), Rectangle<int> (0, 0, 24, getHeight()), Justification::centred);
+            g.setColour (t.text);
+            g.drawText (String (roundToInt (amount.getValue() * 100.0)) + " %", amountLabel, Justification::centredRight);
+            g.setColour (t.bg);
+            g.fillRoundedRectangle (meter.toFloat(), 3.0f);
+            const float mid = (float) meter.getCentreX();
+            const float x = mid + live * (float) meter.getWidth() * 0.5f;
+            g.setColour (Colour (0xffffa24c));
+            g.fillRect (Rectangle<float> (jmin (mid, x), (float) meter.getY(), std::abs (x - mid) + 1.0f, (float) meter.getHeight()));
+        }
+    private:
+        Ctx& ctx;
+        int slot;
+        ComboBox lfo;
+        TextButton dest;
+        Slider amount, spread;
+        RangedAudioParameter* destP = nullptr;
+        std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> lfoAtt;
+        std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> amountAtt, spreadAtt;
+        Rectangle<int> meter, amountLabel;
+        int shownDest = -1;
+        float live = 0.0f;
+        void setDest (int d)
+        {
+            if (destP == nullptr) return;
+            destP->beginChangeGesture();
+            destP->setValueNotifyingHost (destP->convertTo0to1 ((float) d));
+            destP->endChangeGesture();
+            refresh();
+        }
+        void showMenu()
+        {
+            PopupMenu m;
+            m.addItem (1000, "None");
+            String group; PopupMenu sub;
+            auto flush = [&] { if (group.isNotEmpty()) m.addSubMenu (group, sub); sub = PopupMenu(); };
+            for (int g = 0; g < migr::numModGlobal; ++g)
+            {
+                const auto info = migr::modGlobalInfo (g);
+                if (group != info.group) { flush(); group = info.group; }
+                sub.addItem (1 + g, info.name, true, shownDest == 1 + g);
+            }
+            flush(); group = {};
+            PopupMenu all;
+            for (int f = 0; f < migr::numModSrcFields; ++f) all.addItem (migr::kModAllBase + f, migr::modSrcInfo (f).name, true, shownDest == migr::kModAllBase + f);
+            m.addSubMenu ("All sources (phase spread)", all);
+            PopupMenu srcs;
+            for (int i = 0; i < migr::kMaxSources; ++i)
+            {
+                PopupMenu one;
+                for (int f = 0; f < migr::numModSrcFields; ++f)
+                {
+                    const int d = migr::kModSrcBase + i * migr::numModSrcFields + f;
+                    one.addItem (d, migr::modSrcInfo (f).name, true, shownDest == d);
+                }
+                srcs.addSubMenu ("Source " + String (i + 1), one);
+            }
+            m.addSubMenu ("One source", srcs);
+            m.showMenuAsync (PopupMenu::Options().withTargetComponent (&dest), [sp = SafePointer<SlotRow> (this)] (int r)
+            {
+                if (sp == nullptr || r == 0) return;
+                sp->setDest (r == 1000 ? 0 : r);
+            });
+        }
+    };
+}
+
+ModPanel::ModPanel (Ctx& c) : ctx (c)
+{
+    setTitle ("Modulation");
+    for (int n = 0; n < migr::kModSlots; ++n) addAndMakeVisible (slots.add (new SlotRow (c, n)));
+    rebuildEditor();
+    startTimerHz (30);
+}
+
+ModPanel::~ModPanel() { stopTimer(); }
+
+Rectangle<int> ModPanel::tile (int k) const
+{
+    const int w = tilesArea.getWidth() / 4, h = tilesArea.getHeight() / 4;
+    return { tilesArea.getX() + (k % 4) * w, tilesArea.getY() + (k / 4) * h, w, h };
+}
+
+void ModPanel::rebuildEditor()
+{
+    lfoKey = selected * 2 + (ctx.proc.apvts.getRawParameterValue ("lfo" + String (selected + 1) + "sync")->load() > 0.5f ? 1 : 0);
+    lfoStackHolder.reset();
+    lfoOwned.clear();
+    auto st = std::make_unique<Stack> (ctx);
+    const String id = "lfo" + String (selected + 1);
+    auto R = [this] (const String& pid, const String& label) -> SliderRow& { return *static_cast<SliderRow*> (lfoOwned.add (new SliderRow (ctx, pid, label))); };
+    auto C = [this] (const String& pid, const String& label) -> ChoiceRow& { return *static_cast<ChoiceRow*> (lfoOwned.add (new ChoiceRow (ctx, pid, label))); };
+    auto T = [this] (const String& pid, const String& label) -> ToggleRow& { return *static_cast<ToggleRow*> (lfoOwned.add (new ToggleRow (ctx, pid, label))); };
+    st->heading ("LFO " + String (selected + 1));
+    st->add (C (id + "shape", "Shape"), kRowH);
+    auto* flow = new Flow(); lfoOwned.add (flow);
+    flow->add (T (id + "sync", "Sync to tempo")); flow->add (T (id + "bi", "Bipolar")); flow->add (T (id + "retrig", "Restart on play"));
+    st->add (*flow, kRowH);
+    if (ctx.proc.apvts.getRawParameterValue (id + "sync")->load() > 0.5f) st->add (C (id + "div", "Length"), kRowH);
+    else st->add (R (id + "rate", "Rate"), kRowH);
+    st->add (R (id + "phase", "Phase"), kRowH);
+    st->add (R (id + "smooth", "Smooth"), kRowH);
+    st->add (R (id + "rand", "Random"), kRowH);
+    addAndMakeVisible (*st);
+    st->setBounds (editorArea);
+    st->resized();
+    lfoStackHolder = std::move (st);
+}
+
+void ModPanel::timerCallback()
+{
+    auto& e = ctx.proc.engine;
+    traceW = (traceW + 1) % 96;
+    for (int k = 0; k < 16; ++k) trace[(size_t) k][(size_t) traceW] = e.viewLfo[(size_t) k].load();
+    repaint (tilesArea);
+    for (auto* s : slots) static_cast<SlotRow*> (s)->refresh();
+    const int key = selected * 2 + (ctx.proc.apvts.getRawParameterValue ("lfo" + String (selected + 1) + "sync")->load() > 0.5f ? 1 : 0);
+    if (key != lfoKey) rebuildEditor();
+}
+
+void ModPanel::mouseDown (const MouseEvent& e)
+{
+    for (int k = 0; k < 16; ++k)
+        if (tile (k).contains (e.getPosition()))
+        {
+            selected = k;
+            rebuildEditor();
+            ctx.hint ("LFO " + String (k + 1) + ": assign it in the matrix on the right (source, destination, amount).");
+            repaint();
+            return;
+        }
+}
+
+void ModPanel::resized()
+{
+    auto r = getLocalBounds().reduced (12, 8);
+    auto left = r.removeFromLeft (500);
+    r.removeFromLeft (16);
+    left.removeFromTop (26);
+    tilesArea = left.removeFromTop (4 * 58);
+    left.removeFromTop (8);
+    editorArea = left;
+    if (lfoStackHolder) { lfoStackHolder->setBounds (editorArea); lfoStackHolder->resized(); }
+    matrixArea = r;
+    auto m = r;
+    m.removeFromTop (48);
+    const int h = jmin (32, m.getHeight() / migr::kModSlots);
+    for (auto* s : slots) s->setBounds (m.removeFromTop (h));
+}
+
+void ModPanel::paint (Graphics& g)
+{
+    const auto& t = ctx.lnf.theme();
+    auto& e = ctx.proc.engine;
+    g.setColour (t.dim);
+    g.setFont (ctx.settings.display (12.0f));
+    g.drawText (String::fromUTF8 ("LFOS  \xc2\xb7  click one to edit it"), getLocalBounds().reduced (12, 8).removeFromTop (20), Justification::left);
+    auto head = matrixArea.removeFromTop (0);
+    g.drawText (String::fromUTF8 ("MATRIX  \xc2\xb7  16 slots: LFO  >  destination  >  amount"), matrixArea.withHeight (20), Justification::left);
+    {
+        auto cap = matrixArea.withTrimmedTop (24).withHeight (20);
+        g.setFont (ctx.settings.body (12.0f));
+        cap.removeFromLeft (26);
+        g.drawText ("Source", cap.removeFromLeft (98), Justification::left);
+        g.drawText ("Destination", cap.removeFromLeft (226), Justification::left);
+        g.drawText ("Now", cap.removeFromRight (46), Justification::centred);
+        g.drawText ("Phase spread", cap.removeFromRight (84), Justification::centred);
+        g.drawText ("Amount", cap, Justification::left);
+    }
+    // which LFOs are used
+    bool used[16] {};
+    for (int n = 0; n < migr::kModSlots; ++n)
+    {
+        const int l = roundToInt (ctx.proc.apvts.getRawParameterValue ("mod" + String (n + 1) + "lfo")->load());
+        const float a = ctx.proc.apvts.getRawParameterValue ("mod" + String (n + 1) + "amt")->load();
+        const int d = roundToInt (ctx.proc.apvts.getRawParameterValue ("mod" + String (n + 1) + "dest")->load());
+        if (l > 0 && d > 0 && a != 0.0f) used[l - 1] = true;
+    }
+    for (int k = 0; k < 16; ++k)
+    {
+        auto r = tile (k).reduced (3).toFloat();
+        g.setColour (k == selected ? t.space.withAlpha (0.18f) : t.panel);
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (k == selected ? t.space : t.line);
+        g.drawRoundedRectangle (r, 5.0f, k == selected ? 1.6f : 1.0f);
+        const int shape = roundToInt (ctx.proc.apvts.getRawParameterValue ("lfo" + String (k + 1) + "shape")->load());
+        g.setColour (used[k] ? t.text : t.dim);
+        g.setFont (ctx.settings.mono (11.0f));
+        g.drawText (String (k + 1) + "  " + migr::lfoShapeNames()[shape], r.reduced (6, 3).removeFromTop (14), Justification::left);
+        auto plotR = r.reduced (6, 4).withTrimmedTop (16);
+        Path p;
+        for (int i = 0; i < 96; ++i)
+        {
+            const float v = trace[(size_t) k][(size_t) ((traceW + 1 + i) % 96)];
+            const float x = plotR.getX() + plotR.getWidth() * (float) i / 95.0f;
+            const float y = plotR.getCentreY() - v * plotR.getHeight() * 0.45f;
+            if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+        }
+        g.setColour ((used[k] ? Colour (0xffffa24c) : t.dim).withAlpha (used[k] ? 1.0f : 0.5f));
+        g.strokePath (p, PathStrokeType (1.4f));
+        ignoreUnused (e, head);
+    }
+}
+
 DisplayPanel::DisplayPanel (Ctx& c) : Overlay (c, "Display")
 {
     auto setup = [this] (Label& l, ComboBox& b, const String& name, const StringArray& items, int sel)
@@ -2459,14 +2750,14 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
 
     // ---- header
     int ti = 0;
-    for (auto name : { "Scene", "Swarm", "Output & Safety" })
+    for (auto name : { "Scene", "Swarm", "Output & Safety", "Mod" })
     {
         auto* b = tabs.add (new Hinted<TextButton> (name));
         b->setRadioGroupId (77);
         b->setWantsKeyboardFocus (true);
         b->setTitle (String ("View: ") + name);
         b->onClick = [this, ti] { showTab (ti); };
-        b->onHint = [this, ti] { hint ("Shows the " + String (ti == 0 ? "scene: placement, paths, Doppler and room" : ti == 1 ? "swarm: crowds, flocks and insects" : "output format and the safety settings") + ". Shortcut: " + String (ti + 1) + "."); };
+        b->onHint = [this, ti] { hint ("Shows the " + String (ti == 0 ? "scene: placement, paths, Doppler and room" : ti == 1 ? "swarm: crowds, flocks and insects" : ti == 2 ? "output format and the safety settings" : "modulation: 16 LFOs and the matrix") + ". Shortcut: " + String (ti + 1) + "."); };
         addAndMakeVisible (b);
         ++ti;
     }
@@ -2601,6 +2892,10 @@ Content::Content (MigrationsProcessor& p, Settings& s, LookAndFeel& l)
     swarmViewport.setScrollBarsShown (true, false);
     swarmViewport.setScrollBarThickness (8);
     addAndMakeVisible (swarmViewport);
+
+    // ---- mod tab
+    modPanel = std::make_unique<ModPanel> (ctx);
+    addChildComponent (*modPanel);
 
     // ---- output tab
     outLeft = std::make_unique<Stack> (ctx);
@@ -2830,7 +3125,8 @@ void Content::rebuildSceneRight()
         timingRows (false, gest);
     }
     st.heading ("SOUND", dopplerT.get());
-    st.add (R ("dopplerAmount", "Doppler amount"), kRowH); st.add (R ("smoothing"), kRowH);
+    st.add (R ("dopplerAmount", "Doppler amount"), kRowH); st.add (C ("dopplerRange", "Doppler range"), kRowH);
+    st.add (R ("smoothing"), kRowH);
     st.add (R ("distLaw"), kRowH); st.add (R ("occlusion"), kRowH);
     st.add (R ("focus"), kRowH); st.add (R ("nearField", "Near-field"), kRowH);
     st.add (*airT, kRowH);
@@ -2933,7 +3229,7 @@ void Content::displaySettingsChanged()
 
 void Content::showTab (int i)
 {
-    tab = jlimit (0, 2, i);
+    tab = jlimit (0, 3, i);
     for (int k = 0; k < tabs.size(); ++k) tabs[k]->setToggleState (k == tab, dontSendNotification);
     updateVisibility();
     resized();
@@ -2942,7 +3238,8 @@ void Content::showTab (int i)
 
 void Content::updateVisibility()
 {
-    const bool s0 = tab == 0, s1 = tab == 1, s2 = tab == 2;
+    const bool s0 = tab == 0, s1 = tab == 1, s2 = tab == 2, s3 = tab == 3;
+    if (modPanel) modPanel->setVisible (s3);
     for (Component* c : std::initializer_list<Component*> { scene.get(), elevation.get(), strip.get(), formationSeg.get(), &viewRange, &viewRangeLabel, &sceneViewport })
         c->setVisible (s0);
     elevation->setVisible (s0 && scene->view == SceneView::View::Top);
@@ -2996,7 +3293,7 @@ bool Content::keyPressed (const KeyPress& k)
     const auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
     if (ch == 'h' || k.getKeyCode() == KeyPress::F1Key) { openHelp(); return true; }
     if (ch == 'd') { openDisplay(); return true; }
-    if (ch == '1' || ch == '2' || ch == '3') { showTab (ch - '1'); return true; }
+    if (ch == '1' || ch == '2' || ch == '3' || ch == '4') { showTab (ch - '1'); return true; }
     if (ch == '[' || ch == ']')
     {
         int i = ctx.selected + (ch == ']' ? 1 : -1);
@@ -3157,6 +3454,7 @@ void Content::resized()
     outRight->setBounds (o.removeFromRight (420).withTrimmedTop (4));
     layoutView->setBounds (o.removeFromTop (o.getHeight() / 2 + 40).reduced (12));
     speakerTable->setBounds (o.reduced (12, 6));
+    if (modPanel) modPanel->setBounds (main);
 
     if (overlay != nullptr) overlay->setBounds (getLocalBounds());
 }

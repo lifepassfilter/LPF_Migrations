@@ -89,6 +89,20 @@ inline juce::String describe (const juce::String& id)
         { "swarmMode",     "Mixed: one flock that mixes all the sources and follows them, each voice leaning towards the source it copies. Per source: each source has its own swarm round it (or its own part of the stands)." },
         { "srcswShare",    "How many of the swarm's voices copy this source (per source: the size of its swarm, or of its part of the stands)." },
         { "srcswDb",       "Level of this source's voices in the swarm." },
+        { "dopplerRange",  "Safe keeps the Doppler pitch between x0.25 and x4. Wild lets it go from x0.05 to x20: extreme glides and fold-overs at very high speeds (the limiter still protects the output)." },
+        { "lfo_shape",     "The LFO's wave: sine, triangle, saws, square, random steps (sample and hold) or a smooth random drift." },
+        { "lfo_rate",      "How fast the LFO turns, from 0.01 Hz (very slow) to 150 Hz (audio rate: the movement becomes a texture)." },
+        { "lfo_sync",      "Locks the LFO to the host tempo; its length is then set in bars." },
+        { "lfo_div",       "How long one LFO cycle lasts, in bars, when synced." },
+        { "lfo_phase",     "Where in its cycle the LFO starts." },
+        { "lfo_smooth",    "Rounds off the LFO's corners and jumps (square, random steps)." },
+        { "lfo_rand",      "Makes the LFO's speed and depth wander a little, so it never repeats exactly." },
+        { "lfo_bi",        "Bipolar: the LFO swings both ways around the setting. Off: it only adds." },
+        { "lfo_retrig",    "Starts the LFO from its phase every time the host starts playing." },
+        { "mod_lfo",       "Which LFO drives this slot (Off: the slot does nothing)." },
+        { "mod_dest",      "What the slot moves: formation, centre path, swarm, sound, one source, or all the sources at once." },
+        { "mod_amt",       "How much the LFO moves the destination: 100 % is its full swing (180 degrees for an azimuth, 20 m for a distance...). Negative turns it upside down." },
+        { "mod_spread",    "For all sources: each source gets the LFO a little later, so they move one after the other (100 %: spread over one whole cycle)." },
         { "seed",          "Fixes the random draw of the swarm: places, delays, detunes, who speaks when. Same seed, same crowd at every render; change it for another variant." },
         { "swarmDb",       "Level of the whole swarm. It is already balanced for the number of members." },
         { "output",        "Output format: stereo, binaural for headphones, rings, 5.1 to 9.1.6, domes, Ambisonics up to 7th order (64 channels), or your own layout." },
@@ -115,6 +129,14 @@ inline juce::String describe (const juce::String& id)
         while (k < id.length() && juce::CharacterFunctions::isDigit (id[k])) ++k;
         key = "src" + id.substring (k);
     }
+    // LFO and matrix parameters ("lfo3rate", "mod12amt") share one sentence per field
+    for (auto prefix : { "lfo", "mod" })
+        if (id.startsWith (prefix) && id.length() > 3 && juce::CharacterFunctions::isDigit (id[3]))
+        {
+            int k = 3;
+            while (k < id.length() && juce::CharacterFunctions::isDigit (id[k])) ++k;
+            key = juce::String (prefix) + "_" + id.substring (k);
+        }
     auto it = d.find (key);
     return it != d.end() ? it->second : juce::String();
 }

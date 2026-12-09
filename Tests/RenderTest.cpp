@@ -479,6 +479,98 @@ int main (int argc, char** argv)
         write (rm.out, sr, "migrations_mass_sparse_binaural.wav");
     }
 
+    // 12. Modulation and extreme speeds
+    {
+        auto L = Spatial::build (1, false);
+        auto src = chirps (sr, 4.0);
+        auto one = [] (migr::Params& p)
+        {
+            p.src[0].input = 1; p.src[0].follow = false; p.src[0].az = 0; p.src[0].dist = 6;
+            for (int i = 1; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+        };
+        // a 2 Hz sine on source 1 azimuth, 50 %: +-90 degrees, fast (not smoothed away)
+        {
+            migr::Params p; one (p);
+            p.lfo[0].rate = 2.0f;
+            p.mod[0] = { 1, migr::kModSrcBase + 0 * migr::numModSrcFields + migr::MSAz, 0.5f, 1.0f };
+            float lo = 1e9f, hi = -1e9f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (t < 1.0) return;
+                const float a = std::atan2 (e.viewSrc[0][0].load(), e.viewSrc[0][1].load()) * 57.2958f;
+                lo = juce::jmin (lo, a); hi = juce::jmax (hi, a);
+            });
+            check (lo < -80.0f && hi > 80.0f, "LFO 1 (sine 2 Hz, 50 %) on source 1 azimuth swings it from " + juce::String (lo, 0) + " to " + juce::String (hi, 0) + " degrees");
+        }
+        // synced to the bar: 1 bar at 120 BPM = 2 s; a quarter bar in = the top of the sine
+        {
+            migr::Params p; one (p);
+            p.lfo[0].sync = true; p.lfo[0].div = 5;
+            p.mod[0] = { 1, migr::kModSrcBase + migr::MSAz, 0.5f, 1.0f };
+            float at = 0.0f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (std::abs (t - 2.5) < 0.003) at = std::atan2 (e.viewSrc[0][0].load(), e.viewSrc[0][1].load()) * 57.2958f;
+            });
+            check (std::abs (at - 90.0f) < 6.0f, "LFO synced to 1 bar: a quarter of a bar in, azimuth " + juce::String (at, 1) + " degrees (expected 90)");
+        }
+        // all sources with phase spread: 4 sources in the formation ripple out of step
+        {
+            migr::Params p;
+            for (int i = 0; i < 4; ++i) p.src[(size_t) i].input = i + 1;
+            for (int i = 4; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+            p.formRotate = 0.0f; p.formRadius = 8.0f;
+            p.lfo[0].rate = 1.0f;
+            p.mod[0] = { 1, migr::kModAllBase + migr::MSDist, 0.2f, 1.0f };   // +-4 m, a quarter turn apart
+            float rmin = 1e9f, rmax = 0.0f, spreadNow = 0.0f;
+            render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (t < 1.0) return;
+                float r[4];
+                for (int i = 0; i < 4; ++i) r[i] = std::hypot (e.viewSrc[(size_t) i][0].load(), e.viewSrc[(size_t) i][1].load());
+                rmin = juce::jmin (rmin, r[0]); rmax = juce::jmax (rmax, r[0]);
+                spreadNow = juce::jmax (spreadNow, *std::max_element (r, r + 4) - *std::min_element (r, r + 4));
+            });
+            check (rmin < 4.6f && rmax > 11.4f && spreadNow > 5.0f,
+                   "All sources, distance, phase spread: radius " + juce::String (rmin, 1) + " to " + juce::String (rmax, 1)
+                   + " m, sources out of step (up to " + juce::String (spreadNow, 1) + " m apart)");
+        }
+        // audio-rate rotation: 100 turns/s, no teleport fades (the sound never drops out)
+        {
+            migr::Params p;
+            p.src[0].input = 1;
+            for (int i = 1; i < migr::kMaxSources; ++i) p.src[(size_t) i].input = 0;
+            p.formRotate = 100.0f; p.formRadius = 3.0f; p.doppler = false;
+            juce::AudioBuffer<float> tone (1, (int) (2.0 * sr));
+            for (int i = 0; i < tone.getNumSamples(); ++i) tone.setSample (0, i, 0.3f * std::sin (0.05f * (float) i));
+            auto r = render (p, L.get(), tone, sr, 2);
+            float minW = 1e9f;
+            const int w = (int) (0.01 * sr);
+            for (int s0 = (int) (0.5 * sr); s0 + w < (int) (2.0 * sr); s0 += w)
+            {
+                const float e = rms (r.out, 0, s0, w) + rms (r.out, 1, s0, w);
+                minW = juce::jmin (minW, e);
+            }
+            check (finite (r.out) && juce::Decibels::gainToDecibels (minW) > -30.0f,
+                   "Formation at 100 turns/s: no drop-outs (quietest 10 ms: " + juce::String (juce::Decibels::gainToDecibels (minW), 1) + " dB)");
+        }
+        // Doppler range: a pass-by at 1500 m/s stays within x0.25..x4 when Safe, goes beyond when Wild
+        for (int wild = 0; wild < 2; ++wild)
+        {
+            migr::Params p; one (p);
+            p.src[0].pathMode = migr::PathPassBy; p.src[0].speed = 1500.0f; p.src[0].dist = 3.0f; p.pathSize = 200.0f;
+            p.dopplerRange = wild;
+            float pmax = 0.0f, pmin = 100.0f;
+            auto r = render (p, L.get(), src, sr, 2, 256, true, nullptr, [&] (const migr::Engine& e, double t)
+            {
+                if (t < 0.3) return;
+                pmax = juce::jmax (pmax, e.viewSrcPitch[0].load()); pmin = juce::jmin (pmin, e.viewSrcPitch[0].load());
+            });
+            if (wild == 0) check (finite (r.out) && pmax <= 4.01f && pmin >= 0.249f, "Doppler Safe at 1500 m/s: pitch x" + juce::String (pmin, 2) + " to x" + juce::String (pmax, 2));
+            else check (finite (r.out) && (pmax > 4.5f || pmin < 0.2f), "Doppler Wild at 1500 m/s: pitch x" + juce::String (pmin, 2) + " to x" + juce::String (pmax, 2));
+        }
+    }
+
     // 11. Gestures, tempo, manual speaker alignment, test noise
     {
         auto L = Spatial::build (1, false);

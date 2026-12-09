@@ -71,17 +71,21 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
 };
 
-class SliderRow : public juce::Component
+class SliderRow : public juce::Component, private juce::Timer
 {
 public:
     SliderRow (Ctx&, const juce::String& paramID, const juce::String& label = {});
     void resized() override;
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
     void refreshText();
     ParamSlider slider;
 private:
     Ctx& ctx;
     juce::String id;
+    int modIndex = 0;          // the modulation destination this slider is, if any
+    float modShown = 0.0f;
+    void timerCallback() override;
     juce::Label name, value;
     juce::RangedAudioParameter* param = nullptr;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
@@ -124,6 +128,31 @@ private:
     juce::RangedAudioParameter* shareP = nullptr, * levelP = nullptr;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> shareA, levelA;
     void refresh();
+};
+
+// The Mod tab: 16 LFOs (tiles with a live trace, the selected one edited below) and a matrix
+// of 16 slots: LFO -> destination -> amount (and the phase spread for "all sources").
+class ModPanel : public juce::Component, private juce::Timer
+{
+public:
+    explicit ModPanel (Ctx&);
+    ~ModPanel() override;
+    void resized() override;
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+private:
+    Ctx& ctx;
+    int selected = 0;
+    std::array<std::array<float, 96>, 16> trace {};
+    int traceW = 0;
+    std::unique_ptr<juce::Component> lfoStackHolder;
+    juce::OwnedArray<juce::Component> lfoOwned;
+    juce::OwnedArray<juce::Component> slots;
+    juce::Rectangle<int> tilesArea, editorArea, matrixArea;
+    int lfoKey = -1;
+    juce::Rectangle<int> tile (int k) const;
+    void rebuildEditor();
+    void timerCallback() override;
 };
 
 // A row of buttons for a choice parameter (path modes).
@@ -414,6 +443,7 @@ private:
 
     // header
     juce::OwnedArray<Hinted<juce::TextButton>> tabs;
+    std::unique_ptr<ModPanel> modPanel;
     juce::TextButton presets { "Presets" }, abA { "A" }, abB { "B" }, display { "Display" }, helpButton { "Help" };
     juce::Label outChip, safeChip;
     // footer
