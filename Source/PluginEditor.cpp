@@ -2168,6 +2168,7 @@ Component* SpeakerEditor::refreshComponentForCell (int row, int col, bool, Compo
 {
     delete existing;
     if (row < 0 || row >= (int) sp.size()) return nullptr;
+    SafePointer<SpeakerEditor> self (this);
     auto& s = sp[(size_t) row];
     const auto& t = ctx.lnf.theme();
     auto num = [&] (float v, int dec, std::function<void (float)> set) -> Component*
@@ -2177,11 +2178,11 @@ Component* SpeakerEditor::refreshComponentForCell (int row, int col, bool, Compo
         e->setFont (ctx.settings.mono (12.5f));
         e->setColour (Label::textColourId, t.text);
         e->setColour (Label::outlineColourId, t.line);
-        e->onCommit = [this, set] (const String& txt)
+        e->onCommit = [self, set] (const String& txt)
         {
             const float v = txt.retainCharacters ("-0123456789.").getFloatValue();
             if (std::isfinite (v)) set (v);
-            MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this)] { if (sp) sp->changed(); });
+            MessageManager::callAsync ([self] { if (self != nullptr) self->changed(); });
         };
         return e;
     };
@@ -2208,7 +2209,12 @@ Component* SpeakerEditor::refreshComponentForCell (int row, int col, bool, Compo
             auto* b = new CellToggle();
             b->setToggleState (s.lfe, dontSendNotification);
             b->setTitle ("LFE");
-            b->onClick = [this, row, b] { sp[(size_t) row].lfe = b->getToggleState(); MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this)] { if (sp) sp->changed(); }); };
+            b->onClick = [self, row, b]
+            {
+                if (self == nullptr || row >= (int) self->sp.size()) return;
+                self->sp[(size_t) row].lfe = b->getToggleState();
+                MessageManager::callAsync ([self] { if (self != nullptr) self->changed(); });
+            };
             return b;
         }
         case cPing:
@@ -2222,13 +2228,13 @@ Component* SpeakerEditor::refreshComponentForCell (int row, int col, bool, Compo
         {
             auto* b = new CellButton ("X");
             b->setTitle ("Remove this speaker");
-            b->onClick = [this, row]
+            b->onClick = [self, row]
             {
-                MessageManager::callAsync ([sp = SafePointer<SpeakerEditor> (this), row]
+                MessageManager::callAsync ([self, row]
                 {
-                    if (sp == nullptr || row >= (int) sp->sp.size()) return;
-                    sp->sp.erase (sp->sp.begin() + row);
-                    sp->changed();
+                    if (self == nullptr || row >= (int) self->sp.size()) return;
+                    self->sp.erase (self->sp.begin() + row);
+                    self->changed();
                 });
             };
             return b;
